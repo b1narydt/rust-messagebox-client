@@ -1108,34 +1108,53 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 check_status_error(&resp.body)?;
                 Ok(resp)
             }) {
-                Ok(resp) => {
-                    let parsed = serde_json::from_slice::<SendMessageResponse>(&resp.body).ok();
-                    if let Some(results) = parsed.and_then(|r| r.results) {
-                        if !results.is_empty() {
-                            let returned_set: HashSet<String> = results
+                Ok(resp) => match serde_json::from_slice::<SendMessageResponse>(&resp.body) {
+                    Ok(parsed) => {
+                        if let Some(results) = parsed.results {
+                            let allowed_set: HashSet<String> = recipients_vec
                                 .iter()
-                                .map(|r| r.recipient.trim().to_ascii_lowercase())
+                                .map(|r| r.trim().to_ascii_lowercase())
                                 .collect();
+                            let mut returned_set: HashSet<String> =
+                                HashSet::with_capacity(results.len());
+                            for item in results {
+                                let norm = item.recipient.trim().to_ascii_lowercase();
+                                if allowed_set.contains(&norm) && returned_set.insert(norm) {
+                                    sent.push(item);
+                                }
+                            }
+                            let omit_reason = if returned_set.is_empty() {
+                                "relay returned empty results array for batch send"
+                            } else {
+                                "recipient omitted from relay batch response"
+                            };
                             for recipient in &recipients_vec {
                                 if !returned_set.contains(&recipient.trim().to_ascii_lowercase()) {
                                     failed.push(FailedRecipient {
                                         recipient: recipient.clone(),
-                                        error: "recipient omitted from relay batch response"
-                                            .to_string(),
+                                        error: omit_reason.to_string(),
                                     });
                                 }
                             }
-                            sent.extend(results);
                             continue;
                         }
+                        for (recipient, message_id) in recipients_vec.into_iter().zip(message_ids) {
+                            sent.push(SentRecipient {
+                                recipient,
+                                message_id,
+                            });
+                        }
                     }
-                    for (recipient, message_id) in recipients_vec.into_iter().zip(message_ids) {
-                        sent.push(SentRecipient {
-                            recipient,
-                            message_id,
-                        });
+                    Err(err) => {
+                        let err_msg = format!("invalid relay batch send response: {err}");
+                        for recipient in recipients_vec {
+                            failed.push(FailedRecipient {
+                                recipient,
+                                error: err_msg.clone(),
+                            });
+                        }
                     }
-                }
+                },
                 Err(e) => {
                     let err_msg = e.to_string();
                     for recipient in recipients_vec {
@@ -1895,26 +1914,67 @@ const ACK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// If the relay rejects a multi-ID batch with `400 ERR_INVALID_ACKNOWLEDGMENT`
 /// (e.g., because one ID was already deleted or not yet persisted), the batch
 /// is bisected iteratively so the single stale/missing ID cannot poison
-/// healthy sibling IDs in the same batch.
+/// healthy sibling IDs in the same batch. Small failing slices (`<= 4`) fan out
+/// concurrently so worst-case stale batches avoid `2N - 1` sequential RTTs.
 pub(crate) async fn reacknowledge_batch_on_host(
     http: &RelayHttp,
     host: &str,
     message_ids: &[String],
 ) {
+    const LEAF_FANOUT: usize = 4;
+    const MAX_BISECT_PROBES: usize = 64;
+
     if message_ids.is_empty() {
         return;
     }
     let mut stack: Vec<&[String]> = vec![message_ids];
+    let mut probes: usize = 0;
     while let Some(slice) = stack.pop() {
+        probes += 1;
+        if probes > MAX_BISECT_PROBES {
+            tracing::warn!(
+                remaining = slice.len(),
+                "re-ack bisection probe cap reached; deferring remainder"
+            );
+            break;
+        }
         match acknowledge_on_host_within(http, host, slice, std::time::Duration::ZERO).await {
             Ok(()) => {}
             Err(MessageBoxError::Relay(err))
                 if err.status == 400 && err.code == "ERR_INVALID_ACKNOWLEDGMENT" =>
             {
-                if slice.len() > 1 {
+                if slice.len() > LEAF_FANOUT {
                     let mid = slice.len() / 2;
                     stack.push(&slice[mid..]);
                     stack.push(&slice[..mid]);
+                } else if slice.len() > 1 {
+                    let futs = slice.iter().map(|id| {
+                        let single = std::slice::from_ref(id);
+                        async move {
+                            if let Err(e) = acknowledge_on_host_within(
+                                http,
+                                host,
+                                single,
+                                std::time::Duration::ZERO,
+                            )
+                            .await
+                            {
+                                let stale = matches!(
+                                    &e,
+                                    MessageBoxError::Relay(r)
+                                        if r.status == 400 && r.code == "ERR_INVALID_ACKNOWLEDGMENT"
+                                );
+                                if !stale {
+                                    tracing::warn!(
+                                        message_id = %id,
+                                        error = %e,
+                                        "could not acknowledge repeated acknowledged message"
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    join_all(futs).await;
                 }
             }
             Err(e) => tracing::warn!(
@@ -4784,5 +4844,52 @@ mod tests {
             matches!(err3, MessageBoxError::RelayIdentityMismatch(_)),
             "{err3:?}"
         );
+    }
+
+    /// P1-3: an explicit empty `results: []` array in HTTP 200 `/sendMessage`
+    /// batch response MUST mark every recipient failed (`status == "error"`),
+    /// never fabricate delivery confirmations.
+    #[tokio::test]
+    async fn batch_send_rejects_empty_results_array_as_error() {
+        let r1 = ArcWallet::new().identity_hex().await;
+        let r2 = ArcWallet::new().identity_hex().await;
+        let agent = "02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        let relay = ScriptedTransport::new();
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent)],
+            json!({"quote": {"deliveryFee": 0, "recipientFee": 0}}),
+        );
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent)],
+            json!({"quote": {"deliveryFee": 0, "recipientFee": 0}}),
+        );
+        relay.push(200, &[], json!({"status": "success", "results": []}));
+
+        let client = scripted_client(&relay);
+        let res = client
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "inbox".to_string(),
+                    body: "hello".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("returns structured SendListResult");
+
+        assert_eq!(res.status, "error");
+        assert!(
+            res.sent.is_empty(),
+            "empty results array must not fabricate sent entries: {:?}",
+            res.sent
+        );
+        assert_eq!(res.failed.len(), 2);
+        assert!(res.failed.iter().any(|f| f.recipient == r1));
+        assert!(res.failed.iter().any(|f| f.recipient == r2));
     }
 }

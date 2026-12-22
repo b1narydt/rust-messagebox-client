@@ -102,54 +102,129 @@ fn lock_room_membership(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Bounded capacity for off-reader `on_join_failed` callback dispatch when the
+/// control lane overflows on the `authsocket` reader thread.
+const JOIN_FAILED_CALLBACK_QUEUE_CAPACITY: usize = 64;
+
+/// How `handle_join_failed` delivers the user callback:
+/// - `Direct`: invoked with `catch_unwind` from the async dispatcher task
+///   (already off the `authsocket` reader thread).
+/// - `Offload`: pushed onto a bounded channel drained by a dedicated worker so
+///   reader-thread control-queue overflow never executes user code inline.
+enum JoinFailedTarget<'a> {
+    Direct(&'a JoinFailedCallback),
+    Offload(&'a mpsc::Sender<(String, Option<String>)>),
+}
+
+/// Snapshot the room's current membership epoch at wire arrival time so a
+/// delayed `joinFailed` or `joinedRoom` cannot mutate a newer `join_room` epoch.
+fn snapshot_room_epoch(
+    event_name: &str,
+    data: &serde_json::Value,
+    room_membership: &SharedRoomMembership,
+) -> Option<u64> {
+    if event_name != "joinFailed" && event_name != "joinedRoom" {
+        return None;
+    }
+    let (room_id, _) = extract_room_event(data)?;
+    lock_room_membership(room_membership)
+        .rooms
+        .get(&room_id)
+        .map(|(epoch, _)| *epoch)
+}
+
+fn invoke_join_failed_callback(cb: &JoinFailedCallback, room_id: String, reason: Option<String>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cb(room_id, reason);
+    })) {
+        let detail = format_panic_payload(payload.as_ref());
+        tracing::error!(panic = %detail, "on_join_failed callback panicked; isolated");
+    }
+}
+
 /// Apply a `joinFailed` control frame synchronously (used by both the dispatcher
 /// and the full-control-queue fallback so `joinFailed` is never silently dropped).
+///
+/// Only tears down the room if its current membership epoch matches
+/// `expected_epoch`, preventing a delayed `joinFailed` for an older attempt
+/// from dropping a newer `join_room`.
 fn handle_join_failed(
     room_id: String,
     reason: Option<String>,
+    expected_epoch: Option<u64>,
     room_membership: &SharedRoomMembership,
     subscriptions: &SubscriptionMap,
-    on_join_failed: Option<&JoinFailedCallback>,
+    on_join_failed: Option<JoinFailedTarget<'_>>,
 ) {
+    let removed = {
+        let mut membership = lock_room_membership(room_membership);
+        let matches_epoch = match (expected_epoch, membership.rooms.get(&room_id)) {
+            (Some(exp), Some((cur, _))) => *cur == exp,
+            _ => false,
+        };
+        if matches_epoch {
+            membership.rooms.remove(&room_id);
+            crate::client::shrink_map_if_oversized(&mut membership.rooms);
+            true
+        } else {
+            false
+        }
+    };
+    if !removed {
+        tracing::debug!(
+            %room_id,
+            expected_epoch,
+            "ignoring stale joinFailed for superseded or already-left room"
+        );
+        return;
+    }
     tracing::warn!(
         %room_id,
         reason = reason.as_deref().unwrap_or("unspecified"),
         "relay refused room join"
     );
-    {
-        let mut membership = lock_room_membership(room_membership);
-        membership.rooms.remove(&room_id);
-        crate::client::shrink_map_if_oversized(&mut membership.rooms);
-    }
     let event_key = format!("sendMessage-{room_id}");
     {
         let mut subs = lock_subscriptions(subscriptions);
         subs.remove(&event_key);
         crate::client::shrink_map_if_oversized(&mut subs);
     }
-    if let Some(cb) = on_join_failed {
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cb(room_id, reason);
-        })) {
-            let detail = format_panic_payload(payload.as_ref());
-            tracing::error!(panic = %detail, "on_join_failed callback panicked; isolated");
+    match on_join_failed {
+        Some(JoinFailedTarget::Direct(cb)) => invoke_join_failed_callback(cb, room_id, reason),
+        Some(JoinFailedTarget::Offload(tx)) => {
+            if let Err(err) = tx.try_send((room_id, reason)) {
+                tracing::warn!(
+                    error = %err,
+                    "on_join_failed off-reader callback queue full or closed"
+                );
+            }
         }
+        None => {}
     }
 }
 
 /// Apply a `joinedRoom` control frame synchronously. Only marks the room joined
-/// if it is still locally desired, so a delayed `joinedRoom` frame cannot
-/// resurrect a room after `leave_room` or `joinFailed`.
-fn handle_joined_room(room_id: String, room_membership: &SharedRoomMembership) {
+/// if its current epoch still matches `expected_epoch`, so a delayed
+/// `joinedRoom` frame cannot resurrect a room after `leave_room` or `joinFailed`
+/// or confirm a superseded join attempt.
+fn handle_joined_room(
+    room_id: String,
+    expected_epoch: Option<u64>,
+    room_membership: &SharedRoomMembership,
+) {
     let mut membership = lock_room_membership(room_membership);
-    if let Some((_, joined)) = membership.rooms.get_mut(&room_id) {
-        *joined = true;
-        tracing::debug!(%room_id, "relay confirmed room join");
-    } else {
-        tracing::debug!(
-            %room_id,
-            "ignoring delayed joinedRoom for room no longer desired locally"
-        );
+    match (expected_epoch, membership.rooms.get_mut(&room_id)) {
+        (Some(exp), Some((cur, joined))) if *cur == exp => {
+            *joined = true;
+            tracing::debug!(%room_id, "relay confirmed room join");
+        }
+        _ => {
+            tracing::debug!(
+                %room_id,
+                expected_epoch,
+                "ignoring delayed or stale joinedRoom for room"
+            );
+        }
     }
 }
 
@@ -158,16 +233,18 @@ fn handle_joined_room(room_id: String, room_membership: &SharedRoomMembership) {
 fn route_control_event(
     event_name: &str,
     data: &serde_json::Value,
+    expected_epoch: Option<u64>,
     room_membership: &SharedRoomMembership,
     subscriptions: &SubscriptionMap,
     pending_acks: &PendingAcks,
-    on_join_failed: Option<&JoinFailedCallback>,
+    on_join_failed: Option<JoinFailedTarget<'_>>,
 ) {
     if event_name == "joinFailed" {
         if let Some((room_id, reason)) = extract_room_event(data) {
             handle_join_failed(
                 room_id,
                 reason,
+                expected_epoch,
                 room_membership,
                 subscriptions,
                 on_join_failed,
@@ -175,7 +252,7 @@ fn route_control_event(
         }
     } else if event_name == "joinedRoom" {
         if let Some((room_id, _)) = extract_room_event(data) {
-            handle_joined_room(room_id, room_membership);
+            handle_joined_room(room_id, expected_epoch, room_membership);
         }
     } else {
         lock_waiters(pending_acks).route(event_name, data);
@@ -184,7 +261,7 @@ fn route_control_event(
 
 /// Control items queued onto the prioritized control lane of the dispatcher.
 enum ControlItem {
-    Event(String, serde_json::Value),
+    Event(String, serde_json::Value, Option<u64>),
     /// Sentinel used by [`MessageBoxWebSocket::close`] to flush already-queued
     /// inbound events to subscribers before clearing local subscription state.
     Drain(oneshot::Sender<()>),
@@ -487,6 +564,9 @@ pub struct MessageBoxWebSocket {
     control_tx: mpsc::Sender<ControlItem>,
     /// Background dispatcher task handle, aborted on close and Drop.
     dispatcher_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Optional off-reader worker for `on_join_failed` callbacks queued on
+    /// control-lane overflow; aborted on close and Drop.
+    join_failed_worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Optional notify woken whenever this socket closes, errors, or drops.
     on_disconnect: Option<Arc<Notify>>,
     /// The URL this socket was opened to.
@@ -648,12 +728,19 @@ impl MessageBoxWebSocket {
             mpsc::channel::<ControlItem>(CONTROL_EVENT_QUEUE_CAPACITY);
         let (room_tx, mut room_rx) =
             mpsc::channel::<(String, serde_json::Value)>(ROOM_EVENT_QUEUE_CAPACITY);
+        let (fallback_join_failed_tx, join_failed_rx) = match on_join_failed.as_ref() {
+            Some(_) => {
+                let (tx, rx) =
+                    mpsc::channel::<(String, Option<String>)>(JOIN_FAILED_CALLBACK_QUEUE_CAPACITY);
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
         let fallback_control_tx = control_tx.clone();
         let fallback_room_tx = room_tx.clone();
         let fallback_pending_acks = pending_acks.clone();
         let fallback_room_membership = room_membership.clone();
         let fallback_subscriptions = subscriptions.clone();
-        let fallback_on_join_failed = on_join_failed.clone();
         ws.set_fallback(Arc::new(move |event_name, data| {
             if event_name.starts_with("sendMessage-") {
                 if let Err(mpsc::error::TrySendError::Full((ev, _))) =
@@ -665,25 +752,45 @@ impl MessageBoxWebSocket {
                         "inbound WebSocket room queue full; dropping live delivery (HTTP polling will recover)"
                     );
                 }
-            } else if let Err(mpsc::error::TrySendError::Full(ControlItem::Event(ev, data))) =
-                fallback_control_tx.try_send(ControlItem::Event(event_name, data))
-            {
-                tracing::warn!(
-                    event = %ev,
-                    capacity = CONTROL_EVENT_QUEUE_CAPACITY,
-                    "inbound WebSocket control queue full; routing control event synchronously"
-                );
-                route_control_event(
-                    &ev,
-                    &data,
-                    &fallback_room_membership,
-                    &fallback_subscriptions,
-                    &fallback_pending_acks,
-                    fallback_on_join_failed.as_ref(),
-                );
+            } else {
+                let room_epoch =
+                    snapshot_room_epoch(&event_name, &data, &fallback_room_membership);
+                if let Err(mpsc::error::TrySendError::Full(ControlItem::Event(
+                    ev,
+                    data,
+                    expected_epoch,
+                ))) =
+                    fallback_control_tx.try_send(ControlItem::Event(event_name, data, room_epoch))
+                {
+                    tracing::warn!(
+                        event = %ev,
+                        capacity = CONTROL_EVENT_QUEUE_CAPACITY,
+                        "inbound WebSocket control queue full; routing control event with off-reader callback dispatch"
+                    );
+                    route_control_event(
+                        &ev,
+                        &data,
+                        expected_epoch,
+                        &fallback_room_membership,
+                        &fallback_subscriptions,
+                        &fallback_pending_acks,
+                        fallback_join_failed_tx
+                            .as_ref()
+                            .map(JoinFailedTarget::Offload),
+                    );
+                }
             }
         }))
         .await;
+
+        let join_failed_worker = match (on_join_failed.clone(), join_failed_rx) {
+            (Some(cb), Some(mut rx)) => Some(tokio::spawn(async move {
+                while let Some((room_id, reason)) = rx.recv().await {
+                    invoke_join_failed_callback(&cb, room_id, reason);
+                }
+            })),
+            _ => None,
+        };
 
         // Dispatcher task: MessageBox application routing with prioritized control lane.
         let dispatcher_handle = {
@@ -699,14 +806,15 @@ impl MessageBoxWebSocket {
                         biased;
                         ctrl = control_rx.recv() => {
                             match ctrl {
-                                Some(ControlItem::Event(event_name, data)) => {
+                                Some(ControlItem::Event(event_name, data, expected_epoch)) => {
                                     route_control_event(
                                         &event_name,
                                         &data,
+                                        expected_epoch,
                                         &room_membership,
                                         &subscriptions,
                                         &pending_acks,
-                                        on_join_failed.as_ref(),
+                                        on_join_failed.as_ref().map(JoinFailedTarget::Direct),
                                     );
                                 }
                                 Some(ControlItem::Drain(done)) => {
@@ -761,6 +869,7 @@ impl MessageBoxWebSocket {
             join_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ROOM_JOINS)),
             control_tx,
             dispatcher_handle: std::sync::Mutex::new(Some(dispatcher_handle)),
+            join_failed_worker: std::sync::Mutex::new(join_failed_worker),
             on_disconnect,
             url: url.to_string(),
         })
@@ -795,6 +904,14 @@ impl MessageBoxWebSocket {
     pub(crate) fn teardown_nonblocking(&self) {
         if let Some(handle) = self
             .dispatcher_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        if let Some(handle) = self
+            .join_failed_worker
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
@@ -1066,9 +1183,17 @@ impl MessageBoxWebSocket {
         ) {
             let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, done_rx).await;
         }
-        // 4. Abort the dispatcher task so no background task leaks after close.
+        // 4. Abort the dispatcher and off-reader joinFailed tasks so no background task leaks after close.
         if let Some(handle) = self
             .dispatcher_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        if let Some(handle) = self
+            .join_failed_worker
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
@@ -1309,9 +1434,10 @@ mod tests {
         assert!(lock_waiters(&waiters).waiting.is_empty(), "nothing leaks");
     }
 
-    /// P0-5 & P1-5: `route_control_event` handles `joinFailed` synchronously
-    /// (stripping room membership + subscriptions + firing callback) and a
-    /// delayed `joinedRoom` never resurrects a room that was already left.
+    /// P0-5, P1-5 & P2-1: `route_control_event` validates join epochs on `joinFailed`
+    /// and `joinedRoom`, prevents delayed `joinedRoom` resurrection, ignores stale
+    /// `joinFailed` from an older join attempt, and offloads callbacks off the reader
+    /// thread on overflow.
     #[test]
     fn route_control_event_handles_join_failed_and_prevents_resurrection() {
         let membership: SharedRoomMembership =
@@ -1324,30 +1450,59 @@ mod tests {
             failed_clone.lock().unwrap().push(room);
         });
 
-        // Mark room joined and register a subscriber.
-        {
+        // Attempt 1 (epoch 1): mark room joined and register a subscriber.
+        let epoch1 = {
             let mut m = lock_room_membership(&membership);
             m.next_epoch += 1;
             let epoch = m.next_epoch;
             m.rooms.insert("03abc-inbox".to_string(), (epoch, true));
-        }
-        assert!(lock_room_membership(&membership)
-            .rooms
-            .get("03abc-inbox")
-            .is_some_and(|&(_, joined)| joined));
+            epoch
+        };
         subscriptions.lock().unwrap().insert(
             "sendMessage-03abc-inbox".to_string(),
             vec![(1, Arc::new(|_| {}))],
         );
 
-        // Synchronous `joinFailed` (same path used on control queue overflow).
+        // Attempt 2 (epoch 2) supersedes attempt 1 before an older `joinFailed`
+        // for epoch 1 is processed. The stale `joinFailed` MUST NOT drop attempt 2.
+        let epoch2 = {
+            let mut m = lock_room_membership(&membership);
+            m.next_epoch += 1;
+            let epoch = m.next_epoch;
+            m.rooms.insert("03abc-inbox".to_string(), (epoch, true));
+            epoch
+        };
         route_control_event(
             "joinFailed",
-            &json!({"roomId": "03abc-inbox", "error": "denied"}),
+            &json!({"roomId": "03abc-inbox", "error": "stale"}),
+            Some(epoch1),
             &membership,
             &subscriptions,
             &waiters,
-            Some(&on_join_failed),
+            Some(JoinFailedTarget::Direct(&on_join_failed)),
+        );
+        assert_eq!(
+            lock_room_membership(&membership).rooms.get("03abc-inbox"),
+            Some(&(epoch2, true)),
+            "stale joinFailed must not drop newer join epoch"
+        );
+        assert!(subscriptions
+            .lock()
+            .unwrap()
+            .contains_key("sendMessage-03abc-inbox"));
+        assert!(failed_rooms.lock().unwrap().is_empty());
+
+        // Matching epoch `joinFailed` via Offload (control-queue overflow path)
+        // removes room + subscriptions immediately and queues the callback off-reader.
+        let (offload_tx, mut offload_rx) = mpsc::channel(4);
+        route_control_event(
+            "joinFailed",
+            &json!({"roomId": "03abc-inbox", "error": "denied"}),
+            Some(epoch2),
+            &membership,
+            &subscriptions,
+            &waiters,
+            Some(JoinFailedTarget::Offload(&offload_tx)),
         );
         assert!(!lock_room_membership(&membership)
             .rooms
@@ -1356,17 +1511,25 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key("sendMessage-03abc-inbox"));
-        assert_eq!(failed_rooms.lock().unwrap().as_slice(), &["03abc-inbox"]);
+        assert!(
+            failed_rooms.lock().unwrap().is_empty(),
+            "offload path must not invoke callback synchronously on reader thread"
+        );
+        assert_eq!(
+            offload_rx.try_recv().ok(),
+            Some(("03abc-inbox".to_string(), Some("denied".to_string())))
+        );
 
         // A delayed `joinedRoom` after `joinFailed` / `leave_room` MUST NOT
         // resurrect room membership.
         route_control_event(
             "joinedRoom",
             &json!({"roomId": "03abc-inbox"}),
+            Some(epoch2),
             &membership,
             &subscriptions,
             &waiters,
-            Some(&on_join_failed),
+            Some(JoinFailedTarget::Direct(&on_join_failed)),
         );
         assert!(
             !lock_room_membership(&membership)

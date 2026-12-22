@@ -74,6 +74,60 @@ pub(crate) fn build_query_url(
     Ok(url.into())
 }
 
+/// Build the `/permissions/get` request URL with percent-encoded camelCase query params.
+pub fn build_get_permission_url(
+    base_host: &str,
+    recipient: &str,
+    message_box: &str,
+    sender: Option<&str>,
+) -> Result<String, MessageBoxError> {
+    let mut query: Vec<(&str, &str)> = vec![("recipient", recipient), ("messageBox", message_box)];
+    if let Some(s) = sender {
+        query.push(("sender", s));
+    }
+    build_query_url(base_host, "/permissions/get", &query)
+}
+
+/// Build the `/permissions/list` request URL with percent-encoded camelCase query params.
+///
+/// Matches TypeScript `MessageBoxClient.listMessageBoxPermissions` and official
+/// conformance vector `messaging.messagebox-http.listpermissions.2` (`messageBox`).
+pub fn build_list_permissions_url(
+    base_host: &str,
+    message_box: Option<&str>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<String, MessageBoxError> {
+    let limit_str = limit.map(|l| l.to_string());
+    let offset_str = offset.map(|o| o.to_string());
+    let mut query: Vec<(&str, &str)> = Vec::new();
+
+    if let Some(mb) = message_box {
+        query.push(("messageBox", mb));
+    }
+    if let Some(ref l) = limit_str {
+        query.push(("limit", l.as_str()));
+    }
+    if let Some(ref o) = offset_str {
+        query.push(("offset", o.as_str()));
+    }
+
+    build_query_url(base_host, "/permissions/list", &query)
+}
+
+/// Build the `/permissions/quote` request URL with percent-encoded camelCase query params.
+pub fn build_quote_url(
+    base_host: &str,
+    recipient: &str,
+    message_box: &str,
+) -> Result<String, MessageBoxError> {
+    build_query_url(
+        base_host,
+        "/permissions/quote",
+        &[("recipient", recipient), ("messageBox", message_box)],
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Permission and notification methods
 // ---------------------------------------------------------------------------
@@ -119,13 +173,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 self.resolve_host_for_recipient(recipient).await?
             }
         };
-        // NOTE: query param key is camelCase `messageBox` — not snake_case.
-        let mut query: Vec<(&str, &str)> =
-            vec![("recipient", recipient), ("messageBox", message_box)];
-        if let Some(s) = sender {
-            query.push(("sender", s));
-        }
-        let url = build_query_url(&base, "/permissions/get", &query)?;
+        let url = build_get_permission_url(&base, recipient, message_box, sender)?;
 
         let response = self.get_json(&url).await?;
         check_status_error(&response.body)?;
@@ -136,9 +184,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// List permission records for this identity key.
     ///
-    /// GETs `/permissions/list` with percent-encoded snake_case `message_box`
-    /// query param — this is the unique endpoint that uses snake_case for its
-    /// query key (Pitfall 1: do NOT use `messageBox` here).
+    /// GETs `/permissions/list` with percent-encoded camelCase query params
+    /// (`messageBox`, `limit`, `offset`), matching TypeScript
+    /// `MessageBoxClient.listMessageBoxPermissions` and conformance vector
+    /// `messaging.messagebox-http.listpermissions.2`.
     pub async fn list_message_box_permissions(
         &self,
         message_box: Option<&str>,
@@ -147,22 +196,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         override_host: Option<&str>,
     ) -> Result<Vec<MessageBoxPermission>, MessageBoxError> {
         let base = self.assert_initialized(override_host).await?;
-        let limit_str = limit.map(|l| l.to_string());
-        let offset_str = offset.map(|o| o.to_string());
-        let mut query: Vec<(&str, &str)> = Vec::new();
-
-        // CRITICAL: key is snake_case `message_box` — NOT `messageBox`.
-        if let Some(mb) = message_box {
-            query.push(("message_box", mb));
-        }
-        if let Some(ref l) = limit_str {
-            query.push(("limit", l.as_str()));
-        }
-        if let Some(ref o) = offset_str {
-            query.push(("offset", o.as_str()));
-        }
-
-        let url = build_query_url(base, "/permissions/list", &query)?;
+        let url = build_list_permissions_url(base, message_box, limit, offset)?;
 
         let response = self.get_json(&url).await?;
         check_status_error(&response.body)?;
@@ -190,12 +224,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 self.resolve_host_for_recipient(recipient).await?
             }
         };
-        // NOTE: query param key is camelCase `messageBox` here.
-        let url = build_query_url(
-            &base,
-            "/permissions/quote",
-            &[("recipient", recipient), ("messageBox", message_box)],
-        )?;
+        let url = build_quote_url(&base, recipient, message_box)?;
 
         let response = self.get_json(&url).await?;
         check_status_error(&response.body)?;
@@ -375,16 +404,21 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     let host = if let Some(h) = override_host {
                         h.to_string()
                     } else {
-                        self.resolve_host_for_recipient(recipient)
-                            .await
-                            .unwrap_or_else(|_| self.host().to_string())
+                        match self.resolve_host_for_recipient(recipient).await {
+                            Ok(resolved) => resolved,
+                            Err(err) => {
+                                tracing::warn!(
+                                    recipient,
+                                    error = %err,
+                                    fallback_host = %self.host(),
+                                    "overlay host resolution failed during multi-quote; falling back to default host"
+                                );
+                                self.host().to_string()
+                            }
+                        }
                     };
 
-                    let url = build_query_url(
-                        &host,
-                        "/permissions/quote",
-                        &[("recipient", recipient), ("messageBox", message_box)],
-                    )?;
+                    let url = build_quote_url(&host, recipient, message_box)?;
 
                     let response = match self.get_json(&url).await {
                         Ok(r) => r,
@@ -464,6 +498,21 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     }
 
                     let blocked = recipient_fee < 0;
+                    if !blocked && delivery_fee > 0 && agent_key.is_none() {
+                        return Ok(SingleQuoteOutcome {
+                            host,
+                            agent_key: None,
+                            quote: RecipientQuote {
+                                recipient: recipient.to_string(),
+                                message_box: message_box.to_string(),
+                                delivery_fee: 0,
+                                recipient_fee: 0,
+                                status: "error: missing x-bsv-auth-identity-key".to_string(),
+                            },
+                            blocked: false,
+                        });
+                    }
+
                     let status = if blocked {
                         "blocked".to_string()
                     } else if recipient_fee == 0 && delivery_fee == 0 {
@@ -886,26 +935,21 @@ mod tests {
         assert!(!json.contains("recipient_fee"), "no snake_case leakage");
     }
 
-    /// `get_message_box_permission` builds URL with camelCase query params.
+    /// `build_get_permission_url` builds URL with camelCase query params.
     ///
     /// The URL must contain `messageBox=` (camelCase) — not `message_box=`.
     #[test]
     fn get_permission_url_uses_camel_case_query_params() {
-        // Test URL construction logic directly.
         let host = "https://example.com";
         let recipient = "03recipient";
         let message_box = "inbox";
         let sender = Some("03sender");
 
-        let mut url =
-            format!("{host}/permissions/get?recipient={recipient}&messageBox={message_box}");
-        if let Some(s) = sender {
-            url.push_str(&format!("&sender={s}"));
-        }
+        let url = build_get_permission_url(host, recipient, message_box, sender).unwrap();
 
         assert!(
             url.contains("messageBox=inbox"),
-            "must use camelCase messageBox"
+            "must use camelCase messageBox: {url}"
         );
         assert!(!url.contains("message_box"), "must not use snake_case");
         assert!(
@@ -918,63 +962,99 @@ mod tests {
         );
     }
 
-    /// `get_message_box_permission` omits `sender` param when None.
+    /// `build_get_permission_url` omits `sender` param when None.
     #[test]
     fn get_permission_url_omits_sender_when_none() {
         let host = "https://example.com";
-        let recipient = "03recipient";
-        let message_box = "inbox";
-        let sender: Option<&str> = None;
-
-        let mut url =
-            format!("{host}/permissions/get?recipient={recipient}&messageBox={message_box}");
-        if let Some(s) = sender {
-            url.push_str(&format!("&sender={s}"));
-        }
+        let url = build_get_permission_url(host, "03recipient", "inbox", None).unwrap();
 
         assert!(!url.contains("sender"), "sender param absent when None");
         assert!(url.contains("messageBox=inbox"), "messageBox present");
     }
 
-    /// `list_message_box_permissions` uses snake_case `message_box` query param.
-    ///
-    /// This is Pitfall 1: /permissions/list uses snake_case for the query key,
-    /// unlike every other endpoint that uses camelCase.
+    /// P1-5: `build_list_permissions_url` and `list_message_box_permissions` use
+    /// camelCase `messageBox` query param (matching TS `MessageBoxClient` and
+    /// conformance vector `messaging.messagebox-http.listpermissions.2`).
     #[test]
-    fn list_permissions_url_uses_snake_case_message_box_param() {
+    fn list_permissions_url_uses_camel_case_message_box_param() {
         let host = "https://example.com";
-        let message_box = Some("notifications");
-
-        let mut url = format!("{host}/permissions/list");
-        let mut params: Vec<String> = Vec::new();
-
-        // CRITICAL: snake_case key
-        if let Some(mb) = message_box {
-            params.push(format!("message_box={mb}"));
-        }
-        if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
-        }
+        let url =
+            build_list_permissions_url(host, Some("notifications"), Some(25), Some(5)).unwrap();
 
         assert!(
-            url.contains("message_box=notifications"),
-            "must use snake_case message_box key: {url}"
+            url.contains("messageBox=notifications"),
+            "must use camelCase messageBox key: {url}"
         );
         assert!(
-            !url.contains("messageBox"),
-            "must NOT use camelCase messageBox in list endpoint: {url}"
+            !url.contains("message_box"),
+            "must NOT use snake_case message_box in list endpoint: {url}"
         );
+        assert!(url.contains("limit=25"), "limit param present: {url}");
+        assert!(url.contains("offset=5"), "offset param present: {url}");
+
+        let unfiltered = build_list_permissions_url(host, None, None, None).unwrap();
+        assert_eq!(unfiltered, "https://example.com/permissions/list");
     }
 
-    /// `get_message_box_quote` URL uses camelCase `messageBox` query param.
+    /// P1-5 end-to-end regression test: `list_message_box_permissions` sends
+    /// `GET /permissions/list?messageBox=...` over the transport layer.
+    #[tokio::test]
+    async fn list_message_box_permissions_sends_camel_case_message_box_over_wire() {
+        use crate::transport::scripted::ScriptedTransport;
+        use bsv::services::overlay_tools::Network;
+
+        let relay = ScriptedTransport::new();
+        relay.push(
+            200,
+            &[],
+            serde_json::json!({ "status": "success", "permissions": [] }),
+        );
+        let wallet = ArcWallet::new();
+        let client = MessageBoxClient::new(
+            "https://example.com".to_string(),
+            wallet,
+            None,
+            Network::Mainnet,
+        )
+        .with_transport(relay.clone());
+
+        let perms = client
+            .list_message_box_permissions(Some("inbox"), Some(10), Some(2), None)
+            .await
+            .expect("list_message_box_permissions succeeds");
+        assert!(perms.is_empty());
+
+        let sent = relay.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].method, "GET");
+        let parsed = url::Url::parse(&sent[0].url).expect("valid URL");
+        assert_eq!(parsed.path(), "/permissions/list");
+        let params: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params.get("messageBox").map(String::as_str), Some("inbox"));
+        assert!(
+            !params.contains_key("message_box"),
+            "must not emit snake_case message_box: {}",
+            sent[0].url
+        );
+        assert_eq!(params.get("limit").map(String::as_str), Some("10"));
+        assert_eq!(params.get("offset").map(String::as_str), Some("2"));
+    }
+
+    /// `build_quote_url` uses camelCase `messageBox` query param.
     #[test]
     fn quote_url_uses_camel_case_message_box_param() {
         let host = "https://example.com";
-        let url = format!("{host}/permissions/quote?recipient=03r&messageBox=inbox");
+        let url = build_quote_url(host, "03r", "inbox").unwrap();
         assert!(
             url.contains("messageBox=inbox"),
-            "quote endpoint uses camelCase"
+            "quote endpoint uses camelCase: {url}"
+        );
+        assert!(
+            url.contains("recipient=03r"),
+            "quote endpoint includes recipient: {url}"
         );
         assert!(!url.contains("message_box"), "not snake_case");
     }

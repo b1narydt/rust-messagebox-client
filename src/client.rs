@@ -38,8 +38,8 @@ type SharedCertificateProvider = Arc<std::sync::Mutex<Option<CertificateProvider
 type SubscriptionRegistry = HashMap<String, Vec<(u64, SubscriptionCallback)>>;
 /// Spawned HTTP poll backstop task handles deduplicated per `(host, room_id)`.
 type PollTaskMap = HashMap<(String, String), tokio::task::JoinHandle<()>>;
-/// Live payment-request verification tasks keyed by `room_id`.
-type LiveRequestTaskMap = HashMap<String, Vec<tokio::task::JoinHandle<()>>>;
+/// Live payment-request verification tasks keyed by `(host, room_id)` matching `PollTaskMap`.
+type LiveRequestTaskMap = HashMap<(String, String), Vec<tokio::task::JoinHandle<()>>>;
 
 /// Backoff bounds for the proactive reconnect supervisor.
 const RECONNECT_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
@@ -488,11 +488,16 @@ fn abort_room_tasks(
     }
     {
         let mut req_tasks = lock_ids(live_request_tasks);
-        if let Some(handles) = req_tasks.remove(room_id) {
-            for handle in handles {
-                handle.abort();
+        req_tasks.retain(|(_, key_room), handles| {
+            if key_room == room_id {
+                for handle in handles.drain(..) {
+                    handle.abort();
+                }
+                false
+            } else {
+                true
             }
-        }
+        });
         shrink_map_if_oversized(&mut req_tasks);
     }
 }
@@ -600,7 +605,48 @@ async fn reconnect_ws<W>(
     joined_rooms: &Arc<std::sync::Mutex<HashSet<String>>>,
     on_live_status: &SharedLiveStatusCallback,
     connections: &AtomicU64,
+    poll_notify: &Notify,
     dial_lock: &Mutex<()>,
+    reconnect_active: &AtomicBool,
+    ws_session_epoch: &AtomicU64,
+    expected_epoch: u64,
+    dial: &WsDial<W>,
+    is_reconnect: bool,
+) -> Result<(), MessageBoxError>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    let dialing = dial_lock.lock().await;
+    reconnect_ws_locked(
+        ws_state,
+        subscriptions,
+        joined_rooms,
+        on_live_status,
+        connections,
+        poll_notify,
+        &dialing,
+        reconnect_active,
+        ws_session_epoch,
+        expected_epoch,
+        dial,
+        is_reconnect,
+    )
+    .await
+}
+
+/// Core reconnect/connect routine requiring the caller to already hold
+/// `ws_dial_lock` (proven by `_dialing`), allowing `ensure_ws_connected` to
+/// atomically validate/update `ws_target_host` and `ws_session_epoch` before
+/// dialing without releasing `ws_dial_lock` in between.
+#[allow(clippy::too_many_arguments)]
+async fn reconnect_ws_locked<W>(
+    ws_state: &Arc<Mutex<Option<Arc<crate::websocket::MessageBoxWebSocket>>>>,
+    subscriptions: &Arc<std::sync::Mutex<SubscriptionRegistry>>,
+    joined_rooms: &Arc<std::sync::Mutex<HashSet<String>>>,
+    on_live_status: &SharedLiveStatusCallback,
+    connections: &AtomicU64,
+    poll_notify: &Notify,
+    _dialing: &tokio::sync::MutexGuard<'_, ()>,
     reconnect_active: &AtomicBool,
     ws_session_epoch: &AtomicU64,
     expected_epoch: u64,
@@ -615,7 +661,6 @@ where
             && ws_session_epoch.load(Ordering::Acquire) == expected_epoch
     };
 
-    let _dialing = dial_lock.lock().await;
     if !is_session_valid() {
         return Err(MessageBoxError::WebSocket("disconnected".to_string()));
     }
@@ -772,6 +817,7 @@ where
         }
     }
     connections.fetch_add(1, Ordering::AcqRel);
+    poll_notify.notify_waiters();
     emit_live_status_if_active(
         on_live_status,
         LiveConnectionState::Live,
@@ -857,6 +903,9 @@ pub struct MessageBoxClient<W: WalletInterface + Clone + 'static> {
     ws_target_host: Arc<std::sync::Mutex<String>>,
     /// Event-driven wakeup for the proactive reconnect supervisor (replaces 1 Hz polling).
     reconnect_notify: Arc<Notify>,
+    /// Event-driven wakeup for HTTP poll backstop tasks so catch-up listing runs
+    /// immediately after a WebSocket reconnect instead of waiting up to `POLL_TICK`.
+    poll_notify: Arc<Notify>,
     /// Handle for the background reconnect supervisor task, aborted on
     /// `disconnect_web_socket` and `Drop`.
     reconnect_supervisor: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -884,7 +933,7 @@ pub struct MessageBoxClient<W: WalletInterface + Clone + 'static> {
     /// aborted on `leave_room`, `SubscriptionHandle::drop`, `joinFailed`,
     /// `disconnect_web_socket`, and `Drop`.
     poll_tasks: Arc<std::sync::Mutex<PollTaskMap>>,
-    /// Background tasks spawned by `listen_for_live_payment_requests*` keyed by `room_id`,
+    /// Background tasks spawned by `listen_for_live_payment_requests*` keyed by `(host, room_id)`,
     /// aborted on `leave_room`, `SubscriptionHandle::drop`, `joinFailed`,
     /// `disconnect_web_socket`, and `Drop`.
     live_request_tasks: Arc<std::sync::Mutex<LiveRequestTaskMap>>,
@@ -910,6 +959,11 @@ pub struct MessageBoxClient<W: WalletInterface + Clone + 'static> {
     /// refund (`send_payment`) already succeeded in `reject_payment_with`, so
     /// retries after an ack failure never double-refund.
     pub(crate) refunded_payments: Arc<std::sync::Mutex<BoundedIdSet>>,
+    /// Bounded in-process cache of already-minted PeerPay `PaymentToken`s whose
+    /// relay delivery (`send_message`) failed, keyed by operation-scoped
+    /// idempotency key (e.g. `fulfill:<msg_id>`, `refund:<msg_id>`). Retrying
+    /// re-delivers the cached token without minting a second on-chain transaction.
+    pub(crate) pending_payment_tokens: Arc<std::sync::Mutex<BoundedPendingTokens>>,
 }
 
 impl<W: WalletInterface + Clone + 'static> Drop for MessageBoxClient<W> {
@@ -917,6 +971,7 @@ impl<W: WalletInterface + Clone + 'static> Drop for MessageBoxClient<W> {
         self.ws_session_epoch.fetch_add(1, Ordering::AcqRel);
         self.reconnect_active.store(false, Ordering::Release);
         self.reconnect_notify.notify_waiters();
+        self.poll_notify.notify_waiters();
         if let Some(handle) = lock_ids(&self.reconnect_supervisor).take() {
             handle.abort();
         }
@@ -975,6 +1030,8 @@ const ACKED_IDS: usize = 10_000;
 const DEFAULT_LISTENER_DEDUP_IDS: usize = 2_048;
 /// In-process idempotency window for completed payment fulfillments and refunds.
 const PAYMENT_IDEMPOTENCY_IDS: usize = 4_096;
+/// Bounded in-process cache size for minted-but-undelivered payment tokens.
+const PENDING_PAYMENT_TOKENS_CAPACITY: usize = 256;
 
 impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// Construct a new `MessageBoxClient`, validating and normalizing `host`.
@@ -1052,6 +1109,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             ws_session_epoch: Arc::new(AtomicU64::new(0)),
             ws_target_host,
             reconnect_notify: Arc::new(Notify::new()),
+            poll_notify: Arc::new(Notify::new()),
             reconnect_supervisor: Arc::new(std::sync::Mutex::new(None)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             poll_interval: DEFAULT_POLL_INTERVAL,
@@ -1072,6 +1130,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             ))),
             refunded_payments: Arc::new(std::sync::Mutex::new(BoundedIdSet::new(
                 PAYMENT_IDEMPOTENCY_IDS,
+            ))),
+            pending_payment_tokens: Arc::new(std::sync::Mutex::new(BoundedPendingTokens::new(
+                PENDING_PAYMENT_TOKENS_CAPACITY,
             ))),
         }
     }
@@ -1276,32 +1337,33 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     }
 
     /// Track a background task spawned by a live payment-request listener under
-    /// `room_id` so `leave_room`, `SubscriptionHandle::drop`, `joinFailed`,
+    /// `(host, room_id)` so `leave_room`, `SubscriptionHandle::drop`, `joinFailed`,
     /// `disconnect_web_socket()`, and `Drop` abort it cleanly.
     pub(crate) fn register_live_request_task(
         &self,
+        host: String,
         room_id: String,
         handle: tokio::task::JoinHandle<()>,
     ) {
         let mut tasks = lock_ids(&self.live_request_tasks);
-        let list = tasks.entry(room_id).or_default();
+        let list = tasks.entry((host, room_id)).or_default();
         list.retain(|h| !h.is_finished());
         list.push(handle);
     }
 
-    /// How this client dials its WebSocket at `override_host` or its own host:
-    /// the host [`relay_host`](Self::relay_host) returns, so a pinned client
-    /// dials its own host as configured.
-    async fn ws_dial(
+    /// Build a [`WsDial`] bound to `self.ws_target_host` and `session_epoch`.
+    ///
+    /// Does NOT mutate `self.ws_target_host` — target-host selection and
+    /// mismatch enforcement happen atomically in `ensure_ws_connected` under
+    /// `ws_dial_lock`.
+    fn ws_dial(
         &self,
-        override_host: Option<&str>,
+        identity_key: String,
         session_epoch: u64,
     ) -> Result<WsDial<W>, MessageBoxError> {
         if let Some(ref opts) = self.socket_options {
             opts.validate()?;
         }
-        let url = self.relay_host(override_host)?.to_string();
-        *lock_ids(&self.ws_target_host) = url;
         let joined_rooms = self.joined_rooms.clone();
         let subscriptions = self.subscriptions.clone();
         let poll_tasks = self.poll_tasks.clone();
@@ -1344,7 +1406,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         });
         Ok(WsDial {
             target_host: self.ws_target_host.clone(),
-            identity_key: self.get_identity_key().await?,
+            identity_key,
             expected_relay_key: self.expected_relay_key.clone(),
             http: self.http.clone(),
             certificate_provider: self.certificate_provider.clone(),
@@ -1546,7 +1608,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             lock_ids(&self.joined_rooms).insert(room_id);
         }
 
-        self.spawn_reconnect_supervisor(None).await?;
+        self.spawn_reconnect_supervisor().await?;
         emit_live_status_if_active(
             &self.on_live_status,
             LiveConnectionState::Live,
@@ -1610,12 +1672,15 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     // WebSocket live messaging
     // -----------------------------------------------------------------------
 
-    /// Ensure a WebSocket connection is established and authenticated.
+    /// Ensure a WebSocket connection is established and authenticated against
+    /// `override_host` (or `self.host()` when `None`).
     ///
-    /// If no connection exists or the existing connection is no longer connected,
-    /// creates a new `MessageBoxWebSocket` with the current identity key.
-    /// `rust_socketio` handles the Socket.IO handshake and HTTP-to-WS upgrade
-    /// internally — we pass the same base URL used for HTTP requests.
+    /// Refuses to silently reuse a WebSocket connected to a DIFFERENT host or
+    /// hijack `ws_target_host` while active rooms/subscriptions exist on another
+    /// host. Serializes session activation and target-host updates with
+    /// [`disconnect_web_socket`](Self::disconnect_web_socket) under
+    /// `ws_dial_lock` -> `ws_state` so concurrent connect/disconnect races
+    /// never leave zombie sockets or misordered `LiveStatus` events.
     async fn ensure_ws_connected(
         &self,
         override_host: Option<&str>,
@@ -1626,38 +1691,93 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         if let Some(ref opts) = self.socket_options {
             opts.validate()?;
         }
-        // Re-enable reconnects and re-ack worker in case the caller previously
-        // disconnected and is now explicitly opening a fresh WebSocket session.
-        self.reack.resume();
-        self.reconnect_active.store(true, Ordering::Release);
-        let session_epoch = self.ws_session_epoch.load(Ordering::Acquire);
-        // Fast path: already connected.
-        if self
-            .ws_state
-            .lock()
-            .await
-            .as_ref()
-            .map(|ws| ws.is_connected())
-            .unwrap_or(false)
+        // Fetch identity key before acquiring `ws_dial_lock`.
+        let identity_key = self.get_identity_key().await?;
+
+        // Fast path: session is already active and connected to `target_host`.
         {
-            // Only supervise if there are active subscriptions or joined rooms
-            // to keep alive.
-            if !lock_ids(&self.subscriptions).is_empty() || !lock_ids(&self.joined_rooms).is_empty()
-            {
-                self.spawn_reconnect_supervisor(override_host).await?;
+            let ws_guard = self.ws_state.lock().await;
+            if self.reconnect_active.load(Ordering::Acquire) {
+                if let Some(ws) = ws_guard.as_ref().filter(|ws| ws.is_connected()) {
+                    if !crate::transport::same_host(ws.url(), &target_host) {
+                        return Err(MessageBoxError::WebSocket(format!(
+                            "WebSocket already connected to {} (cannot reuse for {}); disconnect first or route via HTTP",
+                            ws.url(),
+                            target_host
+                        )));
+                    }
+                    let has_rooms = !lock_ids(&self.subscriptions).is_empty()
+                        || !lock_ids(&self.joined_rooms).is_empty();
+                    drop(ws_guard);
+                    if has_rooms {
+                        self.spawn_reconnect_supervisor().await?;
+                    }
+                    return Ok(());
+                }
             }
-            return Ok(());
         }
 
-        *lock_ids(&self.ws_target_host) = target_host;
-        let dial = self.ws_dial(override_host, session_epoch).await?;
-        reconnect_ws(
+        // Slow path: serialize with concurrent dials and `disconnect_web_socket()`.
+        let dialing = self.ws_dial_lock.lock().await;
+
+        let session_epoch = {
+            let ws_guard = self.ws_state.lock().await;
+            if self.reconnect_active.load(Ordering::Acquire) {
+                if let Some(ws) = ws_guard.as_ref().filter(|ws| ws.is_connected()) {
+                    if !crate::transport::same_host(ws.url(), &target_host) {
+                        return Err(MessageBoxError::WebSocket(format!(
+                            "WebSocket already connected to {} (cannot reuse for {}); disconnect first or route via HTTP",
+                            ws.url(),
+                            target_host
+                        )));
+                    }
+                    let has_rooms = !lock_ids(&self.subscriptions).is_empty()
+                        || !lock_ids(&self.joined_rooms).is_empty();
+                    drop(ws_guard);
+                    drop(dialing);
+                    if has_rooms {
+                        self.spawn_reconnect_supervisor().await?;
+                    }
+                    return Ok(());
+                }
+            }
+
+            // Never hijack `ws_target_host` while active rooms/subscriptions
+            // are bound to another host (e.g. during a transient drop before
+            // the reconnect supervisor finishes).
+            let has_active_rooms = !lock_ids(&self.subscriptions).is_empty()
+                || !lock_ids(&self.joined_rooms).is_empty();
+            if has_active_rooms {
+                let current_target = lock_ids(&self.ws_target_host).clone();
+                if !crate::transport::same_host(&current_target, &target_host) {
+                    return Err(MessageBoxError::WebSocket(format!(
+                        "WebSocket session has active rooms on {} (cannot switch target to {}); leave rooms or disconnect first",
+                        current_target, target_host
+                    )));
+                }
+            }
+
+            *lock_ids(&self.ws_target_host) = target_host;
+            if !self.reconnect_active.load(Ordering::Acquire) {
+                let next = self.ws_session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                self.reack.resume();
+                self.reconnect_active.store(true, Ordering::Release);
+                next
+            } else {
+                self.reack.resume();
+                self.ws_session_epoch.load(Ordering::Acquire)
+            }
+        };
+
+        let dial = self.ws_dial(identity_key, session_epoch)?;
+        reconnect_ws_locked(
             &self.ws_state,
             &self.subscriptions,
             &self.joined_rooms,
             &self.on_live_status,
             &self.ws_connections,
-            &self.ws_dial_lock,
+            &self.poll_notify,
+            &dialing,
             &self.reconnect_active,
             &self.ws_session_epoch,
             session_epoch,
@@ -1665,12 +1785,13 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             false,
         )
         .await?;
+        drop(dialing);
 
         // Only spawn the proactive reconnect supervisor when active
         // subscriptions or joined rooms exist; send-only/HTTP clients keep zero
         // idle tasks.
         if !lock_ids(&self.subscriptions).is_empty() || !lock_ids(&self.joined_rooms).is_empty() {
-            self.spawn_reconnect_supervisor(override_host).await?;
+            self.spawn_reconnect_supervisor().await?;
         }
         Ok(())
     }
@@ -1683,10 +1804,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// dispatcher exits, a WS operation errors, a poll task observes
     /// `!is_connected()`, or rooms/subscriptions empty out (in which case the
     /// supervisor exits cleanly so idle clients hold zero background tasks).
-    async fn spawn_reconnect_supervisor(
-        &self,
-        override_host: Option<&str>,
-    ) -> Result<(), MessageBoxError> {
+    async fn spawn_reconnect_supervisor(&self) -> Result<(), MessageBoxError> {
         if lock_ids(&self.subscriptions).is_empty() && lock_ids(&self.joined_rooms).is_empty() {
             return Ok(());
         }
@@ -1696,8 +1814,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         {
             return Ok(());
         }
+        let identity_key = self.get_identity_key().await?;
         let session_epoch = self.ws_session_epoch.load(Ordering::Acquire);
-        let dial = self.ws_dial(override_host, session_epoch).await?;
+        let dial = self.ws_dial(identity_key, session_epoch)?;
 
         let mut slot = lock_ids(&self.reconnect_supervisor);
         if lock_ids(&self.subscriptions).is_empty() && lock_ids(&self.joined_rooms).is_empty() {
@@ -1712,6 +1831,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         let joined_rooms = self.joined_rooms.clone();
         let on_live_status = self.on_live_status.clone();
         let ws_connections = self.ws_connections.clone();
+        let poll_notify = self.poll_notify.clone();
         let ws_dial_lock = self.ws_dial_lock.clone();
         let reconnect_active = self.reconnect_active.clone();
         let ws_session_epoch = self.ws_session_epoch.clone();
@@ -1771,6 +1891,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                         &joined_rooms,
                         &on_live_status,
                         &ws_connections,
+                        &poll_notify,
                         &ws_dial_lock,
                         &reconnect_active,
                         &ws_session_epoch,
@@ -2034,6 +2155,13 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 let Some(ws) = ws_guard.clone() else {
                     continue;
                 };
+                if !crate::transport::same_host(ws.url(), &effective_host) {
+                    return Err(MessageBoxError::WebSocket(format!(
+                        "WebSocket already connected to {} (cannot listen on {}); disconnect first",
+                        ws.url(),
+                        effective_host
+                    )));
+                }
                 let mut subs = lock_ids(&self.subscriptions);
                 let list = subs.entry(room_id.clone()).or_default();
                 if !list.iter().any(|(id, _)| *id == sub_id) {
@@ -2099,7 +2227,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         // Start the event-driven reconnect supervisor now that a subscription
         // is registered (idempotent if already active).
-        self.spawn_reconnect_supervisor(override_host).await?;
+        self.spawn_reconnect_supervisor().await?;
 
         emit_live_status_if_active(
             &self.on_live_status,
@@ -2130,6 +2258,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 let poll_ws_state = self.ws_state.clone();
                 let poll_connections = self.ws_connections.clone();
                 let poll_reconnect_notify = self.reconnect_notify.clone();
+                let poll_notify = self.poll_notify.clone();
                 let poll_host = effective_host;
                 let poll_message_box = message_box.to_string();
                 let poll_identity_key = identity_key;
@@ -2143,6 +2272,12 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
                 let handle = tokio::spawn(async move {
                     loop {
+                        // Arm the reconnect catch-up notification BEFORE checking
+                        // `ws_connections` / `cadence.due` so no wakeup is lost.
+                        let poll_woke = poll_notify.notified();
+                        tokio::pin!(poll_woke);
+                        poll_woke.as_mut().enable();
+
                         // Stop when the room is no longer active (leave_room / disconnect was called)
                         if !lock_ids(&poll_joined_rooms).contains(&poll_room_id) {
                             break;
@@ -2160,7 +2295,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                         }
                         let live = connected.then(|| poll_connections.load(Ordering::Acquire));
                         if !cadence.due(tokio::time::Instant::now(), live) {
-                            tokio::time::sleep(POLL_TICK).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(POLL_TICK) => {}
+                                _ = poll_woke => {}
+                            }
                             continue;
                         }
 
@@ -2320,59 +2458,56 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         }
         // Validate relay host policy up front so a pinned client rejects an
         // alien `override_host` before any network work.
-        self.relay_host(override_host)?;
+        let validated_override = self.relay_host(override_host)?.to_string();
         // Every rate-limit wait in this send, on the socket or over HTTP,
         // ends by this one deadline.
         let rate_deadline = self.http.rate_limit_deadline();
-        // If no host override, resolve the recipient's host via overlay.
-        // If the recipient is on a DIFFERENT host than ours, we must use HTTP
-        // (send_message with overlay resolution) since our WebSocket is only
-        // connected to self.host.
-        if override_host.is_none() {
-            let resolved = self
-                .resolve_host_for_recipient(recipient)
+
+        // Determine the effective target host unconditionally. When
+        // `override_host` is `None`, resolve the recipient's advertised host
+        // via overlay (falling back to `self.host()`).
+        let target_host = if override_host.is_some() {
+            validated_override
+        } else {
+            self.resolve_host_for_recipient(recipient)
                 .await
-                .unwrap_or_else(|_| self.host().to_string());
-            if !crate::transport::same_host(&resolved, self.host()) {
-                // Recipient is on a different MessageBox server — reuse the
-                // already-resolved host to avoid a redundant overlay lookup.
-                // This is a persisted delivery (no live WS ack possible cross-host).
-                let msg_id = self
-                    .send_persisted(
-                        Some(resolved.as_str()),
-                        recipient,
-                        message_box,
-                        body,
-                        skip_encryption,
-                        check_permissions,
-                        message_id,
-                        rate_deadline,
-                    )
-                    .await?;
-                return Ok(DeliveryMode::Persisted { message_id: msg_id });
-            }
-        } else if let Some(target) = override_host {
-            // If an existing WebSocket is already open to a DIFFERENT relay
-            // than `override_host`, never emit on the wrong relay — route
-            // directly to `override_host` via persisted HTTP delivery.
-            let connected_other_host = self.ws_state.lock().await.as_ref().is_some_and(|ws| {
-                ws.is_connected() && !crate::transport::same_host(ws.url(), target)
+                .unwrap_or_else(|_| self.host().to_string())
+        };
+
+        // Route directly over persisted HTTP whenever:
+        // 1. No override was requested and the recipient's overlay-resolved
+        //    host differs from `self.host()`, OR
+        // 2. The client's WebSocket is already connected to a DIFFERENT host
+        //    than `target_host`, OR
+        // 3. Active rooms/subscriptions are pinned to a DIFFERENT `ws_target_host`.
+        // This guarantees a single-socket client never emits on the wrong relay
+        // and never hijacks `ws_target_host` away from active listeners.
+        let ws_bound_to_other_host = {
+            let ws_guard = self.ws_state.lock().await;
+            let connected_other = ws_guard.as_ref().is_some_and(|ws| {
+                ws.is_connected() && !crate::transport::same_host(ws.url(), &target_host)
             });
-            if connected_other_host {
-                let msg_id = self
-                    .send_persisted(
-                        Some(target),
-                        recipient,
-                        message_box,
-                        body,
-                        skip_encryption,
-                        check_permissions,
-                        message_id,
-                        rate_deadline,
-                    )
-                    .await?;
-                return Ok(DeliveryMode::Persisted { message_id: msg_id });
-            }
+            let active_rooms_other = (!lock_ids(&self.subscriptions).is_empty()
+                || !lock_ids(&self.joined_rooms).is_empty())
+                && !crate::transport::same_host(&lock_ids(&self.ws_target_host), &target_host);
+            connected_other || active_rooms_other
+        };
+        if (override_host.is_none() && !crate::transport::same_host(&target_host, self.host()))
+            || ws_bound_to_other_host
+        {
+            let msg_id = self
+                .send_persisted(
+                    Some(target_host.as_str()),
+                    recipient,
+                    message_box,
+                    body,
+                    skip_encryption,
+                    check_permissions,
+                    message_id,
+                    rate_deadline,
+                )
+                .await?;
+            return Ok(DeliveryMode::Persisted { message_id: msg_id });
         }
 
         // Auto-connect or reconnect — a disconnected socket is replaced with a
@@ -2395,7 +2530,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             // Returns Persisted because no WS ack was received.
             let msg_id = self
                 .send_persisted(
-                    override_host,
+                    Some(target_host.as_str()),
                     recipient,
                     message_box,
                     body,
@@ -2410,29 +2545,22 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         // Join sender's own room before send — TS calls joinRoom(messageBox) which
         // joins `${myIdentityKey}-${messageBox}`. Clone Arc before awaiting and
-        // keep this exact socket handle through rate-limit wait + emit so a
-        // concurrent socket swap to another host cannot misroute the send.
+        // ALWAYS verify `same_host(ws.url(), &target_host)` (even when
+        // `override_host` is `None`) so a concurrent connect to another host
+        // cannot misroute the send.
         let identity_key = self.get_identity_key().await?;
         let my_room = format!("{identity_key}-{message_box}");
         let ws = self.ws_state.lock().await.clone();
         let active_ws = match ws {
-            Some(ws) => {
-                if let Some(target) = override_host {
-                    if !crate::transport::same_host(ws.url(), target) {
-                        None
-                    } else {
-                        ws.join_room(&my_room).await.ok().map(|()| ws)
-                    }
-                } else {
-                    ws.join_room(&my_room).await.ok().map(|()| ws)
-                }
+            Some(ws) if crate::transport::same_host(ws.url(), &target_host) => {
+                ws.join_room(&my_room).await.ok().map(|()| ws)
             }
-            None => None,
+            _ => None,
         };
         let Some(ws) = active_ws else {
             let msg_id = self
                 .send_persisted(
-                    override_host,
+                    Some(target_host.as_str()),
                     recipient,
                     message_box,
                     body,
@@ -2686,54 +2814,92 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// hold strong `Arc<MessageBoxClient>` cycles. Safe to call when no
     /// connection is active (no-op).
     pub async fn disconnect_web_socket(&self) -> Result<(), MessageBoxError> {
-        self.ws_session_epoch.fetch_add(1, Ordering::AcqRel);
-        self.reconnect_active.store(false, Ordering::Release);
-        self.reconnect_notify.notify_waiters();
-        if let Some(handle) = lock_ids(&self.reconnect_supervisor).take() {
-            handle.abort();
-        }
-        self.reack.stop();
-        {
-            let mut joined = lock_ids(&self.joined_rooms);
-            joined.clear();
-            joined.shrink_to(0);
-        }
-        {
-            let mut subs = lock_ids(&self.subscriptions);
-            subs.clear();
-            subs.shrink_to(0);
-        }
-        {
-            let mut poll_tasks = lock_ids(&self.poll_tasks);
-            for (_, handle) in poll_tasks.drain() {
+        // Phase 1: Atomically bump `ws_session_epoch`, disarm reconnects, take
+        // any currently-installed socket, and clear local room/task state while
+        // holding `ws_state` (zero `.await` inside). This immediately invalidates
+        // any in-flight `reconnect_ws_locked` dial so it closes on arrival, and
+        // ensures a concurrent `ensure_ws_connected` either sees `reconnect_active
+        // == false` and starts a brand-new epoch, or aborts its older-epoch dial.
+        let (disconnect_epoch, early_ws) = {
+            let mut ws_guard = self.ws_state.lock().await;
+            let epoch = self.ws_session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.reconnect_active.store(false, Ordering::Release);
+            let early_ws = ws_guard.take();
+            self.reconnect_notify.notify_waiters();
+            self.poll_notify.notify_waiters();
+            if let Some(handle) = lock_ids(&self.reconnect_supervisor).take() {
                 handle.abort();
             }
-            poll_tasks.shrink_to(0);
-        }
-        {
-            let mut live_tasks = lock_ids(&self.live_request_tasks);
-            for (_, handles) in live_tasks.drain() {
-                for handle in handles {
+            self.reack.stop();
+            {
+                let mut joined = lock_ids(&self.joined_rooms);
+                joined.clear();
+                joined.shrink_to(0);
+            }
+            {
+                let mut subs = lock_ids(&self.subscriptions);
+                subs.clear();
+                subs.shrink_to(0);
+            }
+            {
+                let mut poll_tasks = lock_ids(&self.poll_tasks);
+                for (_, handle) in poll_tasks.drain() {
                     handle.abort();
                 }
+                poll_tasks.shrink_to(0);
             }
-            live_tasks.shrink_to(0);
-        }
-        // Wait for any in-flight `reconnect_ws` dial to notice `reconnect_active == false`
-        // and finish tearing down before we take and close the installed socket.
-        let _dialing = self.ws_dial_lock.lock().await;
-        let ws = self.ws_state.lock().await.take();
-        let result = if let Some(ws) = ws {
-            ws.disconnect().await
-        } else {
-            Ok(())
+            {
+                let mut live_tasks = lock_ids(&self.live_request_tasks);
+                for (_, handles) in live_tasks.drain() {
+                    for handle in handles {
+                        handle.abort();
+                    }
+                }
+                live_tasks.shrink_to(0);
+            }
+            (epoch, early_ws)
         };
-        emit_live_status(
-            &self.on_live_status,
-            LiveConnectionState::Closed,
-            &self.joined_rooms,
-            Some("disconnected".to_string()),
-        );
+
+        // Phase 2: Wait for any in-flight dial to finish tearing down under
+        // `ws_dial_lock`. Only touch `ws_state` or emit `Closed` if a newer
+        // `ensure_ws_connected` session has NOT already superseded
+        // `disconnect_epoch`.
+        let _dialing = self.ws_dial_lock.lock().await;
+        let still_disconnected = || {
+            !self.reconnect_active.load(Ordering::Acquire)
+                && self.ws_session_epoch.load(Ordering::Acquire) == disconnect_epoch
+        };
+        let late_ws = {
+            let mut ws_guard = self.ws_state.lock().await;
+            if still_disconnected() {
+                ws_guard.take()
+            } else {
+                None
+            }
+        };
+
+        let mut result = Ok(());
+        if let Some(ws) = early_ws {
+            if let Err(err) = ws.disconnect().await {
+                result = Err(err);
+            }
+        }
+        if let Some(ws) = late_ws {
+            if let Err(err) = ws.disconnect().await {
+                if result.is_ok() {
+                    result = Err(err);
+                }
+            }
+        }
+
+        if still_disconnected() {
+            emit_live_status(
+                &self.on_live_status,
+                LiveConnectionState::Closed,
+                &self.joined_rooms,
+                Some("disconnected".to_string()),
+            );
+        }
         result
     }
 
@@ -3080,6 +3246,60 @@ impl BoundedIdSet {
     /// Returns true if the given ID is currently in the set.
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.set.contains(id)
+    }
+}
+
+/// Bounded FIFO map storing already-minted PeerPay [`crate::types::PaymentToken`]s
+/// whose relay delivery failed, so in-process retries re-deliver the exact same
+/// transaction instead of minting and broadcasting a duplicate on-chain spend.
+pub(crate) struct BoundedPendingTokens {
+    map: HashMap<String, crate::types::PaymentToken>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl BoundedPendingTokens {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            map: HashMap::with_capacity(cap.min(16)),
+            order: VecDeque::with_capacity(cap.min(16)),
+            capacity: cap,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<crate::types::PaymentToken> {
+        self.map.get(key).cloned()
+    }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: String, token: crate::types::PaymentToken) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.map.entry(key.clone())
+        {
+            entry.insert(token);
+            return;
+        }
+        while self.order.len() >= self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, token);
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<crate::types::PaymentToken> {
+        let removed = self.map.remove(key);
+        if removed.is_some() {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            shrink_map_if_oversized(&mut self.map);
+        }
+        removed
     }
 }
 
@@ -4024,6 +4244,7 @@ mod tests {
             }),
         );
         client.register_live_request_task(
+            "https://example.com".to_string(),
             "room-1".to_string(),
             tokio::spawn(async move {
                 let _guard = live_tx;
@@ -4341,6 +4562,7 @@ mod tests {
         let (tx_b, mut rx_b) = tokio::sync::oneshot::channel::<()>();
 
         client.register_live_request_task(
+            "https://example.com".to_string(),
             room_a,
             tokio::spawn(async move {
                 let _guard = tx_a;
@@ -4348,6 +4570,7 @@ mod tests {
             }),
         );
         client.register_live_request_task(
+            "https://example.com".to_string(),
             room_b,
             tokio::spawn(async move {
                 let _guard = tx_b;

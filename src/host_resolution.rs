@@ -538,10 +538,17 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             }
             let mut total_beef_bytes: usize = 0;
             for output in outputs {
-                total_beef_bytes = total_beef_bytes.saturating_add(output.beef.len());
-                if total_beef_bytes > MAX_ADVERTISEMENT_BEEF_BYTES {
-                    return Ok(vec![]);
+                let next_total = total_beef_bytes.saturating_add(output.beef.len());
+                if next_total > MAX_ADVERTISEMENT_BEEF_BYTES {
+                    tracing::warn!(
+                        output_bytes = output.beef.len(),
+                        total_beef_bytes,
+                        max_bytes = MAX_ADVERTISEMENT_BEEF_BYTES,
+                        "skipping oversized overlay advertisement output; preserving already-verified tokens"
+                    );
+                    continue;
                 }
+                total_beef_bytes = next_total;
                 if let Some(token) =
                     decode_verified_advertisement_output(&ik, &output.beef, output.output_index)
                         .await

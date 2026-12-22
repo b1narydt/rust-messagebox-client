@@ -697,6 +697,10 @@ pub struct LiveStatus {
 /// and `retries: Some(_)` are explicitly rejected by [`Self::validate`] because
 /// disabling auto-connect stalls `initialize_connection` and Socket.IO retries
 /// conflict with AuthSocket's protocol-level acknowledgements.
+///
+/// Unlike Socket.IO's browser/Node client, `authsocket` exclusively uses native
+/// WebSocket transport (there is no HTTP long-polling fallback), so no
+/// transport-override option is required.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SocketOptions {
     /// Timeout waiting for initial BRC-103 WebSocket authentication.
@@ -857,7 +861,12 @@ impl std::fmt::Debug for PaymentRequestResult {
 // Phase 3 — PeerPay payment types
 // ---------------------------------------------------------------------------
 
-/// Maximum accepted raw byte size of a PeerPay transaction (64 MiB, matching TS PeerPayClient).
+/// Maximum accepted raw byte size of a PeerPay payment token transaction
+/// (64 MiB, matching TS `PeerPayClient.ts`).
+///
+/// Distinct from the 32 MiB cap enforced on embedded delivery / notification
+/// payments (`MAX_PAYMENT_TX_BYTES` in `peer_pay.rs`, matching TS
+/// `MessageBoxClient.ts` `MAX_PAYMENT_BEEF_BYTES`).
 pub const MAX_PAYMENT_TRANSACTION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PAYMENT_NOTE_CHARACTERS: usize = 500;
 const MAX_PAYMENT_NOTE_BYTES: usize = 2000;

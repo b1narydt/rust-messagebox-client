@@ -56,6 +56,12 @@ fn has_control_chars(value: &str) -> bool {
         .any(|c| matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'))
 }
 
+fn is_valid_request_id(request_id: &str) -> bool {
+    !request_id.trim().is_empty()
+        && request_id.len() <= MAX_PAYMENT_REQUEST_ID_BYTES
+        && !has_control_chars(request_id)
+}
+
 fn validate_request_description(description: &str) -> Result<(), MessageBoxError> {
     let trimmed = description.trim();
     if trimmed.is_empty()
@@ -240,9 +246,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     ) -> Result<(), MessageBoxError> {
         // A pinned client refuses another host before anything else.
         self.relay_host(host_override)?;
-        if request_id.trim().is_empty() || request_id.len() > MAX_PAYMENT_REQUEST_ID_BYTES {
+        let recipient = recipient.trim().to_ascii_lowercase();
+        if !is_valid_request_id(request_id) {
             return Err(MessageBoxError::Validation(
-                "cancel_payment_request requires a non-empty request_id".to_string(),
+                "cancel_payment_request requires a non-empty request_id without control characters"
+                    .to_string(),
             ));
         }
         if !is_valid_proof_hex(request_proof) {
@@ -265,7 +273,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         let body = serde_json::to_string(&message)?;
         self.send_message(
-            recipient,
+            &recipient,
             PAYMENT_REQUESTS_MESSAGEBOX,
             &body,
             false,
@@ -289,6 +297,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// 2. Collect and verify cancellations scoped by `(sender, request_id)` (HMAC proof check)
     /// 3. Filter: expired, cancelled, out-of-range, invalid proof
     /// 4. Auto-acknowledge filtered messages
+    ///
+    /// Transient wallet errors during HMAC verification leave the affected
+    /// request or cancellation unacknowledged so it can be re-evaluated on a
+    /// subsequent poll instead of being permanently deleted.
     ///
     /// Returns only valid, active, in-range requests.
     pub async fn list_incoming_payment_requests(
@@ -329,11 +341,12 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // Stage 2: Collect verified cancellations keyed by (sender_lower, request_id)
         // so one sender can never overwrite or mask another sender's cancellation.
         let mut cancelled_requests: HashSet<(String, String)> = HashSet::new();
+        let mut unverified_cancellations: HashSet<(String, String)> = HashSet::new();
         let mut cancellation_ids: Vec<String> = Vec::new();
 
         for (msg, body) in &parsed {
             if body.cancelled == Some(true) {
-                if verify_payment_request_proof(
+                match verify_payment_request_proof(
                     self.wallet(),
                     self.originator(),
                     &my_identity_key,
@@ -343,11 +356,24 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 )
                 .await
                 {
-                    cancelled_requests
-                        .insert((msg.sender.to_ascii_lowercase(), body.request_id.clone()));
-                    cancellation_ids.push(msg.message_id.clone());
-                } else {
-                    malformed_ids.push(msg.message_id.clone());
+                    ProofVerification::Valid => {
+                        cancelled_requests
+                            .insert((msg.sender.to_ascii_lowercase(), body.request_id.clone()));
+                        cancellation_ids.push(msg.message_id.clone());
+                    }
+                    ProofVerification::Invalid => {
+                        malformed_ids.push(msg.message_id.clone());
+                    }
+                    ProofVerification::WalletError(err) => {
+                        tracing::warn!(
+                            message_id = %msg.message_id,
+                            request_id = %body.request_id,
+                            error = %err,
+                            "transient wallet error verifying payment request cancellation proof; leaving unacknowledged"
+                        );
+                        unverified_cancellations
+                            .insert((msg.sender.to_ascii_lowercase(), body.request_id.clone()));
+                    }
                 }
             }
         }
@@ -402,6 +428,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 cancelled_original_ids.push(msg.message_id.clone());
                 continue;
             }
+            if unverified_cancellations.contains(&request_key) {
+                // A cancellation for this request could not be verified due to a
+                // transient wallet error; defer both messages to a future poll.
+                continue;
+            }
 
             // Check range
             if amount < limits.min_amount || amount > limits.max_amount {
@@ -410,7 +441,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             }
 
             // Verify HMAC proof
-            if !verify_payment_request_proof(
+            match verify_payment_request_proof(
                 self.wallet(),
                 self.originator(),
                 &my_identity_key,
@@ -420,8 +451,20 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             )
             .await
             {
-                malformed_ids.push(msg.message_id.clone());
-                continue;
+                ProofVerification::Valid => {}
+                ProofVerification::Invalid => {
+                    malformed_ids.push(msg.message_id.clone());
+                    continue;
+                }
+                ProofVerification::WalletError(err) => {
+                    tracing::warn!(
+                        message_id = %msg.message_id,
+                        request_id = %body.request_id,
+                        error = %err,
+                        "transient wallet error verifying payment request proof; leaving unacknowledged"
+                    );
+                    continue;
+                }
             }
 
             // Deduplicate by (sender, request_id) — keep first verified copy, ack duplicates
@@ -533,6 +576,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         self.relay_host(host_override)?;
         validate_optional_note(note)?;
         let note_owned = note.map(str::to_string);
+        let payment_cache_key = format!("fulfill:{}", request.message_id);
         self.fulfill_payment_request_with(
             request,
             note_owned.as_deref(),
@@ -541,9 +585,14 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     .await
             },
             |sender, amount| async move {
-                self.send_payment_to_host(&sender, amount, host_override)
-                    .await
-                    .map(Some)
+                self.send_payment_with_token_cache(
+                    &payment_cache_key,
+                    &sender,
+                    amount,
+                    host_override,
+                )
+                .await
+                .map(Some)
             },
             |sender, body| async move {
                 self.send_message(
@@ -744,6 +793,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         limits: PaymentRequestLimits,
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
+        let effective_host = self.relay_host(override_host)?.to_string();
         let my_identity_key = self.get_identity_key().await?;
         let room_id = format!("{my_identity_key}-{PAYMENT_REQUESTS_MESSAGEBOX}");
         let wallet = self.wallet().clone();
@@ -799,7 +849,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             return Err(err);
         }
 
-        self.register_live_request_task(room_id, handle);
+        self.register_live_request_task(effective_host, room_id, handle);
         Ok(())
     }
 
@@ -969,10 +1019,7 @@ pub(crate) fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_valid_payment_request_response(resp: &PaymentRequestResponse) -> bool {
-    if resp.request_id.trim().is_empty()
-        || resp.request_id.len() > MAX_PAYMENT_REQUEST_ID_BYTES
-        || has_control_chars(&resp.request_id)
-    {
+    if !is_valid_request_id(&resp.request_id) {
         return false;
     }
     if validate_optional_note(resp.note.as_deref()).is_err() {
@@ -987,6 +1034,17 @@ fn is_valid_payment_request_response(resp: &PaymentRequestResponse) -> bool {
     }
 }
 
+/// Outcome of verifying a payment request (or cancellation) HMAC proof.
+///
+/// Separates cryptographically invalid/malformed proofs (safe to auto-acknowledge
+/// and drop) from transient wallet backend errors (must NOT auto-acknowledge).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProofVerification {
+    Valid,
+    Invalid,
+    WalletError(String),
+}
+
 async fn verify_payment_request_proof<W: WalletInterface>(
     wallet: &W,
     originator: Option<&str>,
@@ -994,43 +1052,45 @@ async fn verify_payment_request_proof<W: WalletInterface>(
     sender: &str,
     request_id: &str,
     request_proof: &str,
-) -> bool {
+) -> ProofVerification {
     if !is_valid_proof_hex(request_proof) {
-        return false;
+        return ProofVerification::Invalid;
     }
     let Ok(proof_bytes) = hex_to_bytes(request_proof) else {
-        return false;
+        return ProofVerification::Invalid;
     };
     if proof_bytes.len() != 32 {
-        return false;
+        return ProofVerification::Invalid;
     }
     let normalized_my_key = my_identity_key.trim().to_ascii_lowercase();
     let normalized_sender = sender.trim().to_ascii_lowercase();
     let Ok(sender_pk) = PublicKey::from_string(&normalized_sender) else {
-        return false;
+        return ProofVerification::Invalid;
     };
     let proof_data = format!("{request_id}{normalized_my_key}");
-    matches!(
-        wallet
-            .verify_hmac(
-                VerifyHmacArgs {
-                    data: proof_data.as_bytes().to_vec(),
-                    hmac: proof_bytes,
-                    protocol_id: payment_request_auth_protocol(),
-                    key_id: request_id.to_string(),
-                    counterparty: Counterparty {
-                        counterparty_type: CounterpartyType::Other,
-                        public_key: Some(sender_pk),
-                    },
-                    privileged: false,
-                    privileged_reason: None,
-                    seek_permission: None,
+    match wallet
+        .verify_hmac(
+            VerifyHmacArgs {
+                data: proof_data.as_bytes().to_vec(),
+                hmac: proof_bytes,
+                protocol_id: payment_request_auth_protocol(),
+                key_id: request_id.to_string(),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Other,
+                    public_key: Some(sender_pk),
                 },
-                originator,
-            )
-            .await,
-        Ok(r) if r.valid
-    )
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            originator,
+        )
+        .await
+    {
+        Ok(r) if r.valid => ProofVerification::Valid,
+        Ok(_) | Err(bsv::wallet::error::WalletError::InvalidHmac) => ProofVerification::Invalid,
+        Err(e) => ProofVerification::WalletError(e.to_string()),
+    }
 }
 
 async fn verify_live_payment_request_stateful<W: WalletInterface>(
@@ -1051,7 +1111,7 @@ async fn verify_live_payment_request_stateful<W: WalletInterface>(
     }
     let scoped_key = format!("{}:{}", msg.sender.to_ascii_lowercase(), body.request_id);
     if body.cancelled == Some(true) {
-        if verify_payment_request_proof(
+        match verify_payment_request_proof(
             wallet,
             originator,
             my_identity_key,
@@ -1061,7 +1121,18 @@ async fn verify_live_payment_request_stateful<W: WalletInterface>(
         )
         .await
         {
-            cancelled_requests.insert(scoped_key);
+            ProofVerification::Valid => {
+                cancelled_requests.insert(scoped_key);
+            }
+            ProofVerification::Invalid => {}
+            ProofVerification::WalletError(err) => {
+                tracing::warn!(
+                    message_id = %msg.message_id,
+                    request_id = %body.request_id,
+                    error = %err,
+                    "transient wallet error verifying live payment request cancellation proof"
+                );
+            }
         }
         return None;
     }
@@ -1078,7 +1149,7 @@ async fn verify_live_payment_request_stateful<W: WalletInterface>(
     if expires_at <= current_time_ms() {
         return None;
     }
-    if !verify_payment_request_proof(
+    match verify_payment_request_proof(
         wallet,
         originator,
         my_identity_key,
@@ -1088,7 +1159,17 @@ async fn verify_live_payment_request_stateful<W: WalletInterface>(
     )
     .await
     {
-        return None;
+        ProofVerification::Valid => {}
+        ProofVerification::Invalid => return None,
+        ProofVerification::WalletError(err) => {
+            tracing::warn!(
+                message_id = %msg.message_id,
+                request_id = %body.request_id,
+                error = %err,
+                "transient wallet error verifying live payment request proof; skipping live delivery"
+            );
+            return None;
+        }
     }
     if !seen_requests.insert(scoped_key) {
         return None;
@@ -1129,11 +1210,10 @@ pub(crate) async fn verify_live_payment_request<W: WalletInterface>(
 /// Validate that a PaymentRequestMessage has the required fields.
 ///
 /// Matches TS `isValidPaymentRequestMessage()`:
-/// - Must have `requestId`, `senderIdentityKey`, `requestProof` (non-empty bounded strings)
+/// - Must have `requestId`, `senderIdentityKey`, `requestProof` (non-empty bounded strings without control characters)
 /// - Must be either a cancellation (`cancelled: true`) or have `amount`, `description`, `expiresAt`
 fn is_valid_payment_request(msg: &PaymentRequestMessage) -> bool {
-    if msg.request_id.trim().is_empty()
-        || msg.request_id.len() > MAX_PAYMENT_REQUEST_ID_BYTES
+    if !is_valid_request_id(&msg.request_id)
         || msg.sender_identity_key.is_empty()
         || msg.request_proof.is_empty()
     {
@@ -1671,7 +1751,7 @@ mod tests {
         assert_eq!(parsed.request_id, res.request_id);
         assert_eq!(parsed.request_proof, res.request_proof);
 
-        assert!(
+        assert_eq!(
             verify_payment_request_proof(
                 &receiver_wallet,
                 None,
@@ -1681,6 +1761,7 @@ mod tests {
                 &parsed.request_proof,
             )
             .await,
+            ProofVerification::Valid,
             "receiver must verify HMAC proof created from uppercase/padded recipient"
         );
     }
@@ -1815,5 +1896,480 @@ mod tests {
         assert_eq!(pay_calls.load(Ordering::SeqCst), 1);
         assert_eq!(resp_calls.load(Ordering::SeqCst), 2);
         assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Clone)]
+    struct FlakyHmacWallet {
+        inner: Arc<ProtoWallet>,
+        fail_verify_hmac: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl WalletInterface for FlakyHmacWallet {
+        async fn create_action(
+            &self,
+            args: bsv::wallet::interfaces::CreateActionArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::CreateActionResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.create_action(args, orig).await
+        }
+        async fn sign_action(
+            &self,
+            args: bsv::wallet::interfaces::SignActionArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::SignActionResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.sign_action(args, orig).await
+        }
+        async fn abort_action(
+            &self,
+            args: bsv::wallet::interfaces::AbortActionArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::AbortActionResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.abort_action(args, orig).await
+        }
+        async fn list_actions(
+            &self,
+            args: bsv::wallet::interfaces::ListActionsArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::ListActionsResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.list_actions(args, orig).await
+        }
+        async fn internalize_action(
+            &self,
+            args: bsv::wallet::interfaces::InternalizeActionArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::InternalizeActionResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.internalize_action(args, orig).await
+        }
+        async fn list_outputs(
+            &self,
+            args: bsv::wallet::interfaces::ListOutputsArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::ListOutputsResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.list_outputs(args, orig).await
+        }
+        async fn relinquish_output(
+            &self,
+            args: bsv::wallet::interfaces::RelinquishOutputArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::RelinquishOutputResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.relinquish_output(args, orig).await
+        }
+        async fn get_public_key(
+            &self,
+            args: bsv::wallet::interfaces::GetPublicKeyArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::GetPublicKeyResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.get_public_key(args, orig).await
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            args: bsv::wallet::interfaces::RevealCounterpartyKeyLinkageArgs,
+            orig: Option<&str>,
+        ) -> Result<
+            bsv::wallet::interfaces::RevealCounterpartyKeyLinkageResult,
+            bsv::wallet::error::WalletError,
+        > {
+            self.inner.reveal_counterparty_key_linkage(args, orig).await
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            args: bsv::wallet::interfaces::RevealSpecificKeyLinkageArgs,
+            orig: Option<&str>,
+        ) -> Result<
+            bsv::wallet::interfaces::RevealSpecificKeyLinkageResult,
+            bsv::wallet::error::WalletError,
+        > {
+            self.inner.reveal_specific_key_linkage(args, orig).await
+        }
+        async fn encrypt(
+            &self,
+            args: bsv::wallet::interfaces::EncryptArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::EncryptResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.encrypt(args, orig).await
+        }
+        async fn decrypt(
+            &self,
+            args: bsv::wallet::interfaces::DecryptArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::DecryptResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.decrypt(args, orig).await
+        }
+        async fn create_hmac(
+            &self,
+            args: CreateHmacArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::CreateHmacResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.create_hmac(args, orig).await
+        }
+        async fn verify_hmac(
+            &self,
+            args: VerifyHmacArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::VerifyHmacResult, bsv::wallet::error::WalletError>
+        {
+            if self
+                .fail_verify_hmac
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(bsv::wallet::error::WalletError::Internal(
+                    "transient wallet lock timeout".to_string(),
+                ));
+            }
+            self.inner.verify_hmac(args, orig).await
+        }
+        async fn create_signature(
+            &self,
+            args: bsv::wallet::interfaces::CreateSignatureArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::CreateSignatureResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.create_signature(args, orig).await
+        }
+        async fn verify_signature(
+            &self,
+            args: bsv::wallet::interfaces::VerifySignatureArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::VerifySignatureResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.verify_signature(args, orig).await
+        }
+        async fn acquire_certificate(
+            &self,
+            args: bsv::wallet::interfaces::AcquireCertificateArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::Certificate, bsv::wallet::error::WalletError> {
+            self.inner.acquire_certificate(args, orig).await
+        }
+        async fn list_certificates(
+            &self,
+            args: bsv::wallet::interfaces::ListCertificatesArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::ListCertificatesResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.list_certificates(args, orig).await
+        }
+        async fn prove_certificate(
+            &self,
+            args: bsv::wallet::interfaces::ProveCertificateArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::ProveCertificateResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.prove_certificate(args, orig).await
+        }
+        async fn relinquish_certificate(
+            &self,
+            args: bsv::wallet::interfaces::RelinquishCertificateArgs,
+            orig: Option<&str>,
+        ) -> Result<
+            bsv::wallet::interfaces::RelinquishCertificateResult,
+            bsv::wallet::error::WalletError,
+        > {
+            self.inner.relinquish_certificate(args, orig).await
+        }
+        async fn discover_by_identity_key(
+            &self,
+            args: bsv::wallet::interfaces::DiscoverByIdentityKeyArgs,
+            orig: Option<&str>,
+        ) -> Result<
+            bsv::wallet::interfaces::DiscoverCertificatesResult,
+            bsv::wallet::error::WalletError,
+        > {
+            self.inner.discover_by_identity_key(args, orig).await
+        }
+        async fn discover_by_attributes(
+            &self,
+            args: bsv::wallet::interfaces::DiscoverByAttributesArgs,
+            orig: Option<&str>,
+        ) -> Result<
+            bsv::wallet::interfaces::DiscoverCertificatesResult,
+            bsv::wallet::error::WalletError,
+        > {
+            self.inner.discover_by_attributes(args, orig).await
+        }
+        async fn is_authenticated(
+            &self,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::AuthenticatedResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.is_authenticated(orig).await
+        }
+        async fn wait_for_authentication(
+            &self,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::AuthenticatedResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.wait_for_authentication(orig).await
+        }
+        async fn get_height(
+            &self,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::GetHeightResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.get_height(orig).await
+        }
+        async fn get_header_for_height(
+            &self,
+            args: bsv::wallet::interfaces::GetHeaderArgs,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::GetHeaderResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.get_header_for_height(args, orig).await
+        }
+        async fn get_network(
+            &self,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::GetNetworkResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.get_network(orig).await
+        }
+        async fn get_version(
+            &self,
+            orig: Option<&str>,
+        ) -> Result<bsv::wallet::interfaces::GetVersionResult, bsv::wallet::error::WalletError>
+        {
+            self.inner.get_version(orig).await
+        }
+    }
+
+    /// P1-2: Transient `wallet.verify_hmac` errors MUST NOT permanently
+    /// acknowledge/delete valid payment requests or cancellations, whereas
+    /// cryptographically invalid proofs ARE acknowledged.
+    #[tokio::test]
+    async fn list_incoming_payment_requests_does_not_ack_on_transient_wallet_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sender_wallet = ProtoWallet::new(PrivateKey::from_random().expect("sender key"));
+        let receiver_priv = PrivateKey::from_random().expect("receiver key");
+        let sender_key = identity_hex(&sender_wallet).await;
+        let receiver_inner = Arc::new(ProtoWallet::new(receiver_priv));
+        let receiver_key = identity_hex(&receiver_inner).await;
+
+        let fail_flag = Arc::new(AtomicBool::new(true));
+        let flaky_wallet = FlakyHmacWallet {
+            inner: receiver_inner,
+            fail_verify_hmac: fail_flag.clone(),
+        };
+
+        let make_proof = |req_id: &str| {
+            let sw = &sender_wallet;
+            let rk = receiver_key.clone();
+            let rid = req_id.to_string();
+            async move {
+                let data = format!("{rid}{rk}");
+                let hmac = sw
+                    .create_hmac(
+                        CreateHmacArgs {
+                            data: data.as_bytes().to_vec(),
+                            protocol_id: payment_request_auth_protocol(),
+                            key_id: rid,
+                            counterparty: Counterparty {
+                                counterparty_type: CounterpartyType::Other,
+                                public_key: Some(PublicKey::from_string(&rk).expect("rk")),
+                            },
+                            privileged: false,
+                            privileged_reason: None,
+                            seek_permission: None,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("create_hmac");
+                bytes_to_hex(&hmac.hmac)
+            }
+        };
+
+        let future_ms = current_time_ms() + 600_000;
+        let proof_active = make_proof("req-active").await;
+        let proof_cancel = make_proof("req-cancelled").await;
+
+        let active_body = serde_json::to_string(&PaymentRequestMessage {
+            request_id: "req-active".to_string(),
+            sender_identity_key: sender_key.clone(),
+            request_proof: proof_active,
+            amount: Some(5000),
+            description: Some("valid invoice".to_string()),
+            expires_at: Some(future_ms),
+            cancelled: None,
+        })
+        .expect("serialize active");
+        let cancel_orig_body = serde_json::to_string(&PaymentRequestMessage {
+            request_id: "req-cancelled".to_string(),
+            sender_identity_key: sender_key.clone(),
+            request_proof: proof_cancel.clone(),
+            amount: Some(4000),
+            description: Some("cancelled invoice".to_string()),
+            expires_at: Some(future_ms),
+            cancelled: None,
+        })
+        .expect("serialize cancelled orig");
+        let cancel_msg_body = serde_json::to_string(&PaymentRequestMessage {
+            request_id: "req-cancelled".to_string(),
+            sender_identity_key: sender_key.clone(),
+            request_proof: proof_cancel,
+            amount: None,
+            description: None,
+            expires_at: None,
+            cancelled: Some(true),
+        })
+        .expect("serialize cancel");
+        let forged_body = serde_json::to_string(&PaymentRequestMessage {
+            request_id: "req-forged".to_string(),
+            sender_identity_key: sender_key.clone(),
+            request_proof: "00".repeat(32),
+            amount: Some(3000),
+            description: Some("forged".to_string()),
+            expires_at: Some(future_ms),
+            cancelled: None,
+        })
+        .expect("serialize forged");
+
+        let relay = crate::transport::scripted::ScriptedTransport::new();
+        let list_payload = serde_json::json!({
+            "status": "success",
+            "messages": [
+                { "messageId": "m-active", "sender": sender_key, "body": active_body },
+                { "messageId": "m-cancel-orig", "sender": sender_key, "body": cancel_orig_body },
+                { "messageId": "m-cancel-tomb", "sender": sender_key, "body": cancel_msg_body },
+                { "messageId": "m-forged", "sender": sender_key, "body": forged_body }
+            ]
+        });
+
+        // Poll 1: wallet returns transient Err -> ZERO messages acknowledged!
+        relay.push(200, &[], list_payload.clone());
+        let client = MessageBoxClient::new(
+            "https://relay.example".to_string(),
+            flaky_wallet,
+            None,
+            bsv::services::overlay_tools::Network::Local,
+        )
+        .with_transport(relay.clone());
+
+        let listed_during_outage = client
+            .list_incoming_payment_requests(Some("https://relay.example"), None)
+            .await
+            .expect("list succeeds during transient wallet error");
+        assert!(
+            listed_during_outage.is_empty(),
+            "unverified requests must not be surfaced while wallet errors"
+        );
+        let sent_after_poll1 = relay.sent();
+        assert_eq!(
+            sent_after_poll1.len(),
+            1,
+            "transient wallet error MUST NOT trigger /acknowledgeMessage; requests: {sent_after_poll1:?}"
+        );
+        assert!(sent_after_poll1[0].url.ends_with("/listMessages"));
+
+        // Poll 2: wallet recovers -> valid request is returned, cancelled pair + forged are acked.
+        fail_flag.store(false, Ordering::Release);
+        relay.push(200, &[], list_payload);
+        relay.push(200, &[], serde_json::json!({ "status": "success" }));
+
+        let listed_after_recovery = client
+            .list_incoming_payment_requests(Some("https://relay.example"), None)
+            .await
+            .expect("list succeeds after recovery");
+        assert_eq!(listed_after_recovery.len(), 1);
+        assert_eq!(listed_after_recovery[0].request_id, "req-active");
+
+        let sent_after_poll2 = relay.sent();
+        assert_eq!(sent_after_poll2.len(), 3);
+        assert!(sent_after_poll2[2].url.ends_with("/acknowledgeMessage"));
+        let acked: Vec<String> = sent_after_poll2[2]
+            .body
+            .as_ref()
+            .expect("ack body")
+            .get("messageIds")
+            .and_then(|v| v.as_array())
+            .expect("messageIds")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert!(acked.contains(&"m-forged".to_string()));
+        assert!(acked.contains(&"m-cancel-orig".to_string()));
+        assert!(acked.contains(&"m-cancel-tomb".to_string()));
+        assert!(!acked.contains(&"m-active".to_string()));
+    }
+
+    /// P2-4 & P2-6: `cancel_payment_request` normalizes recipient keys and
+    /// rejects control characters in `request_id` consistently with
+    /// `is_valid_payment_request` and `is_valid_payment_request_response`.
+    #[tokio::test]
+    async fn cancel_payment_request_normalizes_recipient_and_rejects_control_chars() {
+        let sender_priv = PrivateKey::from_random().expect("sender key");
+        let receiver_priv = PrivateKey::from_random().expect("receiver key");
+        let receiver_key = receiver_priv.to_public_key().to_der_hex();
+        let wallet = Arc::new(ProtoWallet::new(sender_priv));
+        let relay = crate::transport::scripted::ScriptedTransport::new();
+        relay.push(
+            200,
+            &[],
+            serde_json::json!({
+                "status": "success",
+                "results": [{"recipient": receiver_key, "messageId": "cancel-1"}]
+            }),
+        );
+        let client = MessageBoxClient::new(
+            "https://relay.example".to_string(),
+            wallet,
+            None,
+            bsv::services::overlay_tools::Network::Local,
+        )
+        .with_transport(relay.clone());
+
+        let valid_proof = "ab".repeat(32);
+        let err = client
+            .cancel_payment_request(
+                &receiver_key,
+                "bad\x07id",
+                &valid_proof,
+                Some("https://relay.example"),
+            )
+            .await
+            .expect_err("control char request_id must be rejected");
+        assert!(matches!(err, MessageBoxError::Validation(_)));
+        assert!(!is_valid_payment_request(&PaymentRequestMessage {
+            request_id: "bad\x07id".to_string(),
+            sender_identity_key: receiver_key.clone(),
+            request_proof: valid_proof.clone(),
+            amount: Some(1000),
+            description: Some("ok".to_string()),
+            expires_at: Some(999_999),
+            cancelled: None,
+        }));
+
+        let padded_upper = format!("  {}  ", receiver_key.to_ascii_uppercase());
+        client
+            .cancel_payment_request(
+                &padded_upper,
+                "req-cancel-ok",
+                &valid_proof,
+                Some("https://relay.example"),
+            )
+            .await
+            .expect("normalized cancel succeeds");
+        let sent = relay.sent();
+        assert_eq!(sent.len(), 1);
+        let wire_recipient = sent[0]
+            .body
+            .as_ref()
+            .and_then(|b| b.get("message"))
+            .and_then(|m| m.get("recipient"))
+            .and_then(|r| r.as_str())
+            .expect("wire recipient");
+        assert_eq!(wire_recipient, receiver_key);
     }
 }

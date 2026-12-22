@@ -593,13 +593,15 @@ async fn a_reconnect_fails_the_sends_waiting_on_the_old_socket() {
     let epoch = sender
         .ws_session_epoch
         .load(std::sync::atomic::Ordering::Acquire);
-    let dial = sender.ws_dial(None, epoch).await.expect("dial");
+    let identity_key = sender.get_identity_key().await.expect("identity");
+    let dial = sender.ws_dial(identity_key, epoch).expect("dial");
     within(reconnect_ws(
         &sender.ws_state,
         &sender.subscriptions,
         &sender.joined_rooms,
         &sender.on_live_status,
         &sender.ws_connections,
+        &sender.poll_notify,
         &sender.ws_dial_lock,
         &sender.reconnect_active,
         &sender.ws_session_epoch,
@@ -1119,7 +1121,8 @@ async fn leave_room_during_reconnect_does_not_resurrect_subscription() {
     let epoch = c
         .ws_session_epoch
         .load(std::sync::atomic::Ordering::Acquire);
-    let dial = c.ws_dial(None, epoch).await.expect("dial");
+    let identity_key = c.get_identity_key().await.expect("identity");
+    let dial = c.ws_dial(identity_key, epoch).expect("dial");
     // Drop the subscription handle right as reconnect runs.
     let reconnect_fut = reconnect_ws(
         &c.ws_state,
@@ -1127,6 +1130,7 @@ async fn leave_room_during_reconnect_does_not_resurrect_subscription() {
         &c.joined_rooms,
         &c.on_live_status,
         &c.ws_connections,
+        &c.poll_notify,
         &c.ws_dial_lock,
         &c.reconnect_active,
         &c.ws_session_epoch,
@@ -1369,4 +1373,191 @@ async fn subscription_handle_drop_under_ws_state_contention_still_detaches_callb
     );
 
     c.disconnect_web_socket().await.expect("disconnect");
+}
+
+/// P1-1: When a client's WebSocket is connected to `relay_b` via `override_host`,
+/// calling `ensure_ws_connected(None)` MUST fail with a host mismatch without
+/// hijacking `ws_target_host`, and `send_live_message(..., override_host = None)`
+/// MUST route via HTTP to `self.host()` instead of emitting on `relay_b`.
+#[tokio::test]
+async fn p1_1_override_host_ws_does_not_misroute_default_send_or_hijack_target_host() {
+    let relay_b = Relay::boot(AuthSocketServer::new()).await;
+    let recipient = identity_of(OTHER_KEY).await;
+    let primary_host = "https://relay-a.example";
+
+    let transport = ScriptedTransport::new();
+    let c = client(primary_host)
+        .with_transport(transport.clone())
+        .with_poll_interval(Duration::from_secs(60));
+    // Cache recipient's advertised host as `primary_host` so no overlay call occurs.
+    c.host_cache
+        .insert(recipient.clone(), Some(primary_host.to_string()));
+
+    // Open the client's WS to `relay_b` via `override_host`.
+    let handle =
+        within(c.listen_for_live_messages_scoped("inbox", Arc::new(|_| {}), Some(&relay_b.url)))
+            .await
+            .expect("listen on relay_b");
+
+    // Attempting to connect to `self.host()` (`None`) while connected to `relay_b`
+    // must fail and preserve `ws_target_host == relay_b.url`.
+    let mismatch = c
+        .ensure_ws_connected(None)
+        .await
+        .expect_err("ensure_ws_connected(None) must reject host mismatch");
+    assert!(
+        matches!(mismatch, MessageBoxError::WebSocket(_)),
+        "expected WebSocket host mismatch error, got {mismatch:?}"
+    );
+    assert_eq!(
+        super::lock_ids(&c.ws_target_host).as_str(),
+        relay_b.url.as_str(),
+        "ws_target_host must not be hijacked to self.host()"
+    );
+
+    // Sending with `override_host = None` (targeting `primary_host`) must NOT emit
+    // on `relay_b`; it must route directly to `primary_host/sendMessage` over HTTP.
+    transport.push(
+        200,
+        &[],
+        serde_json::json!({
+            "status": "success",
+            "results": [{"recipient": recipient, "messageId": "msg-a-1"}]
+        }),
+    );
+    let mode = within(c.send_live_message(
+        &recipient,
+        "inbox",
+        "to-relay-a",
+        true,
+        false,
+        Some("msg-a-1"),
+        None,
+    ))
+    .await
+    .expect("send_live_message falls back to HTTP on primary_host");
+    assert!(
+        matches!(mode, DeliveryMode::Persisted { ref message_id } if message_id == "msg-a-1"),
+        "expected Persisted delivery to relay-a, got {mode:?}"
+    );
+
+    let send_reqs: Vec<_> = transport
+        .sent()
+        .into_iter()
+        .filter(|r| r.url.ends_with("/sendMessage"))
+        .collect();
+    assert_eq!(
+        send_reqs.len(),
+        1,
+        "expected exactly one HTTP /sendMessage request"
+    );
+    assert_eq!(
+        send_reqs[0].url,
+        format!("{primary_host}/sendMessage"),
+        "HTTP send must target primary_host, not relay_b"
+    );
+    assert_eq!(
+        super::lock_ids(&c.ws_target_host).as_str(),
+        relay_b.url.as_str(),
+        "send_live_message must not hijack ws_target_host"
+    );
+
+    drop(handle);
+    c.disconnect_web_socket().await.expect("disconnect");
+}
+
+/// P1-4: Concurrent `disconnect_web_socket()` and `initialize_connection()` calls
+/// must serialize cleanly without emitting `LiveConnectionState::Closed` over an
+/// active `Live` session or leaving an orphaned socket after disconnect wins.
+#[tokio::test]
+async fn p1_4_concurrent_disconnect_and_connect_never_emits_closed_over_live_session() {
+    use crate::types::{LiveConnectionState, LiveStatus};
+    use std::sync::atomic::Ordering;
+
+    let relay = Relay::boot(AuthSocketServer::new()).await;
+    let events: Arc<std::sync::Mutex<Vec<(LiveConnectionState, bool)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let c = Arc::new(client(&relay.url));
+    let events_cb = events.clone();
+    let reconnect_active_ref = c.reconnect_active.clone();
+    *super::lock_ids(&c.on_live_status) = Some(Arc::new(move |status: LiveStatus| {
+        let active_now = reconnect_active_ref.load(Ordering::Acquire);
+        events_cb
+            .lock()
+            .expect("events lock")
+            .push((status.state, active_now));
+    }));
+
+    for round in 0..6 {
+        // Start from a connected state on even rounds and disconnected on odd rounds.
+        if round % 2 == 0 {
+            within(c.initialize_connection(None))
+                .await
+                .expect("pre-connect");
+        }
+        events.lock().expect("events").clear();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let c1 = c.clone();
+        let b1 = barrier.clone();
+        let t_disc = tokio::spawn(async move {
+            b1.wait().await;
+            c1.disconnect_web_socket().await
+        });
+
+        let c2 = c.clone();
+        let b2 = barrier.clone();
+        let t_conn = tokio::spawn(async move {
+            b2.wait().await;
+            c2.initialize_connection(None).await
+        });
+
+        let (disc_res, conn_res) = within(async { tokio::join!(t_disc, t_conn) }).await;
+        disc_res.expect("disconnect join").expect("disconnect ok");
+        // Connect may either succeed (won the race) or fail with "disconnected" (lost the race).
+        let conn_ok = conn_res.expect("connect join").is_ok();
+
+        let active_after = c.reconnect_active.load(Ordering::Acquire);
+        let ws_after = c.is_ws_connected().await;
+        let recorded = events.lock().expect("events").clone();
+
+        for &(state, active_during_cb) in &recorded {
+            if state == LiveConnectionState::Closed {
+                assert!(
+                    !active_during_cb,
+                    "round {round}: Closed MUST NOT be emitted while reconnect_active == true (events={recorded:?})"
+                );
+            }
+        }
+
+        if active_after {
+            assert!(
+                conn_ok,
+                "round {round}: active session must correspond to successful connect"
+            );
+            assert_eq!(
+                ws_after,
+                Some(true),
+                "round {round}: active session must hold a connected socket"
+            );
+            assert_eq!(
+                recorded.last().map(|(s, _)| *s),
+                Some(LiveConnectionState::Live),
+                "round {round}: final status of surviving live session must be Live (events={recorded:?})"
+            );
+        } else {
+            assert!(
+                ws_after.is_none(),
+                "round {round}: disconnected session must not leave an orphaned socket (ws={ws_after:?})"
+            );
+            assert_eq!(
+                recorded.last().map(|(s, _)| *s),
+                Some(LiveConnectionState::Closed),
+                "round {round}: final status after disconnect wins must be Closed (events={recorded:?})"
+            );
+        }
+    }
+
+    c.disconnect_web_socket().await.expect("final disconnect");
 }

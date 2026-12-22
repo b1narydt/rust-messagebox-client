@@ -429,10 +429,37 @@ async fn all_21_messagebox_http_conformance_vectors() {
                 assert_eq!(vec.input.method, "GET");
                 assert!(vec.input.path.starts_with("/permissions/get?"));
                 let qp = vec.input.query_params.as_ref().expect("queryParams");
-                assert_eq!(qp["messageBox"], "inbox");
+                let recipient = vec
+                    .input
+                    .headers
+                    .get("x-bsv-auth-identity-key")
+                    .and_then(Value::as_str)
+                    .expect("auth identity key");
+                let message_box = qp["messageBox"].as_str().expect("messageBox");
+                let sender = qp.get("sender").and_then(Value::as_str);
+                let built = bsv_messagebox_client::permissions::build_get_permission_url(
+                    host,
+                    recipient,
+                    message_box,
+                    sender,
+                )
+                .expect("build_get_permission_url");
+                let parsed = url::Url::parse(&built).expect("valid built URL");
+                assert_eq!(parsed.path(), "/permissions/get");
+                let built_qp: std::collections::HashMap<String, String> = parsed
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                for (k, v) in qp {
+                    assert_eq!(
+                        built_qp.get(k).map(String::as_str),
+                        v.as_str(),
+                        "production getPermission URL must emit vector query param `{k}`: {built}"
+                    );
+                }
                 assert_eq!(
-                    qp["sender"],
-                    "028d37b941208cd6b8a4c28288eda5f2f16c2b3ab0fcb6d13c18b47fe37b971fc1"
+                    built_qp.get("recipient").map(String::as_str),
+                    Some(recipient)
                 );
 
                 assert_eq!(vec.expected.status, 200);
@@ -456,8 +483,32 @@ async fn all_21_messagebox_http_conformance_vectors() {
                 assert_eq!(vec.input.method, "GET");
                 assert!(vec.input.path.starts_with("/permissions/get?"));
                 let qp = vec.input.query_params.as_ref().expect("queryParams");
-                assert_eq!(qp["messageBox"], "unset_box");
-                assert!(!qp.contains_key("sender"));
+                let recipient = vec
+                    .input
+                    .headers
+                    .get("x-bsv-auth-identity-key")
+                    .and_then(Value::as_str)
+                    .expect("auth identity key");
+                let message_box = qp["messageBox"].as_str().expect("messageBox");
+                let built = bsv_messagebox_client::permissions::build_get_permission_url(
+                    host,
+                    recipient,
+                    message_box,
+                    None,
+                )
+                .expect("build_get_permission_url");
+                let parsed = url::Url::parse(&built).expect("valid built URL");
+                assert_eq!(parsed.path(), "/permissions/get");
+                let built_qp: std::collections::HashMap<String, String> = parsed
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                assert_eq!(
+                    built_qp.get("messageBox").map(String::as_str),
+                    Some("unset_box")
+                );
+                assert!(!built_qp.contains_key("sender"));
+                assert!(!built_qp.contains_key("message_box"));
 
                 assert_eq!(vec.expected.status, 200);
                 let resp: GetPermissionEnvelope =
@@ -471,7 +522,11 @@ async fn all_21_messagebox_http_conformance_vectors() {
             // ---------------------------------------------------------------
             "messaging.messagebox-http.listpermissions.1" => {
                 assert_eq!(vec.input.method, "GET");
-                assert_eq!(vec.input.path, "/permissions/list");
+                let built = bsv_messagebox_client::permissions::build_list_permissions_url(
+                    host, None, None, None,
+                )
+                .expect("build_list_permissions_url");
+                assert_eq!(built, format!("{host}{}", vec.input.path));
                 assert_eq!(vec.expected.status, 200);
                 let resp: ListPermissionsEnvelope =
                     serde_json::from_value(vec.expected.body.clone()).unwrap();
@@ -483,7 +538,32 @@ async fn all_21_messagebox_http_conformance_vectors() {
                 assert_eq!(vec.input.method, "GET");
                 assert!(vec.input.path.starts_with("/permissions/list?"));
                 let qp = vec.input.query_params.as_ref().expect("queryParams");
-                assert_eq!(qp["messageBox"], "inbox");
+                let message_box = qp["messageBox"].as_str().expect("messageBox");
+                let built = bsv_messagebox_client::permissions::build_list_permissions_url(
+                    host,
+                    Some(message_box),
+                    None,
+                    None,
+                )
+                .expect("build_list_permissions_url");
+                assert_eq!(
+                    built,
+                    format!("{host}{}", vec.input.path),
+                    "production listPermissions URL must match official conformance vector path"
+                );
+                let parsed = url::Url::parse(&built).expect("valid built URL");
+                let built_qp: std::collections::HashMap<String, String> = parsed
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                for (k, v) in qp {
+                    assert_eq!(
+                        built_qp.get(k).map(String::as_str),
+                        v.as_str(),
+                        "production listPermissions URL must emit vector query param `{k}`: {built}"
+                    );
+                }
+                assert!(!built_qp.contains_key("message_box"));
                 assert_eq!(vec.expected.status, 200);
                 let resp: ListPermissionsEnvelope =
                     serde_json::from_value(vec.expected.body.clone()).unwrap();

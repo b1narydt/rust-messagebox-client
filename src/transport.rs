@@ -25,6 +25,10 @@ pub(crate) const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// it returns [`MessageBoxError::RateLimited`].
 pub(crate) const DEFAULT_RATE_LIMIT_WAIT: Duration = MAX_RETRY_AFTER;
 
+/// Maximum error response body size parsed as JSON (64 KiB).
+/// Larger non-2xx bodies skip JSON deserialization to avoid CPU/heap DoS.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// One relay HTTP response.
 #[derive(Debug, Clone)]
 pub(crate) struct RelayResponse {
@@ -57,7 +61,17 @@ impl RelayResponse {
     /// - Anything else is [`MessageBoxError::Http`].
     pub(crate) fn error(&self, url: &str) -> MessageBoxError {
         let body: Option<serde_json::Map<String, serde_json::Value>> =
-            serde_json::from_slice(&self.body).ok();
+            if self.body.len() <= MAX_ERROR_BODY_BYTES {
+                serde_json::from_slice(&self.body).ok()
+            } else {
+                tracing::warn!(
+                    status = self.status,
+                    body_bytes = self.body.len(),
+                    max_bytes = MAX_ERROR_BODY_BYTES,
+                    "skipping JSON parse of oversized relay error body"
+                );
+                None
+            };
         let field = |name: &str| {
             body.as_ref()
                 .and_then(|b| b.get(name))
@@ -134,29 +148,30 @@ pub(crate) trait HttpTransport: Send + Sync {
     ) -> Result<RelayResponse, MessageBoxError>;
 }
 
-/// Classify a `bsv-sdk` `AuthFetch` error into a `MessageBoxError`.
+/// Classify a `bsv-sdk` `AuthError` from `AuthFetch` into a `MessageBoxError`.
 ///
 /// Published `bsv-sdk 0.8.0` rejects unsigned HTTP 429 responses (such as
 /// per-IP edge rate limits) as `AuthError::TransportError("HTTP 429 ...")`
-/// rather than returning a response struct. Recognizing that transport error
-/// here maps it to [`MessageBoxError::RateLimited`] so [`RateGate`] engages
-/// immediately instead of retry-looping or misclassifying as an auth failure.
-pub(crate) fn classify_auth_fetch_error(err: &str) -> MessageBoxError {
-    if is_unsigned_429_error(err) {
-        let retry_after = extract_retry_after_seconds(err)
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_RETRY_AFTER)
-            .clamp(DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER);
-        return MessageBoxError::rate_limited(retry_after, None);
+/// rather than returning a response struct. Anchoring on the `TransportError`
+/// variant and its `"HTTP 429 "` prefix maps it to [`MessageBoxError::RateLimited`]
+/// so [`RateGate`] engages immediately without misclassifying arbitrary URLs or
+/// non-transport errors.
+pub(crate) fn classify_auth_error(err: bsv::auth::AuthError) -> MessageBoxError {
+    if let bsv::auth::AuthError::TransportError(ref msg) = err {
+        if is_unsigned_429_transport_error(msg) {
+            let retry_after = extract_retry_after_seconds(msg)
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_RETRY_AFTER)
+                .clamp(DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER);
+            return MessageBoxError::rate_limited(retry_after, None);
+        }
     }
     MessageBoxError::Auth(err.to_string())
 }
 
-fn is_unsigned_429_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("http 429")
-        || lower.contains("status 429")
-        || lower.contains("429 too many requests")
+fn is_unsigned_429_transport_error(msg: &str) -> bool {
+    let trimmed = msg.trim_start();
+    trimmed.starts_with("HTTP 429 ") || trimmed.starts_with("HTTP 429:") || trimmed == "HTTP 429"
 }
 
 fn extract_retry_after_seconds(err: &str) -> Option<u64> {
@@ -195,7 +210,7 @@ where
     ) -> Result<RelayResponse, MessageBoxError> {
         let response = AuthFetch::fetch(self, url, method, body, headers)
             .await
-            .map_err(|e| classify_auth_fetch_error(&e.to_string()))?;
+            .map_err(classify_auth_error)?;
         Ok(RelayResponse {
             status: response.status,
             headers: response.headers,
@@ -1004,6 +1019,73 @@ mod tests {
             explicit.get("https://explicit-0.example").as_deref(),
             Some(key_a)
         );
+    }
+
+    #[test]
+    fn relay_response_error_bounds_json_parse_on_oversized_body() {
+        // Construct a valid JSON object exceeding MAX_ERROR_BODY_BYTES (64 KiB)
+        // with a `"code"` field. Because it exceeds the cap, RelayResponse::error
+        // must skip JSON parsing and return a plain Http error (or RateLimited for 429).
+        let filler = "x".repeat(MAX_ERROR_BODY_BYTES + 128);
+        let big_json = format!(r#"{{"code":"ERR_HUGE","description":"{filler}"}}"#);
+        assert!(big_json.len() > MAX_ERROR_BODY_BYTES);
+
+        let resp_500 = RelayResponse {
+            status: 500,
+            headers: HashMap::new(),
+            body: big_json.as_bytes().to_vec(),
+            server_identity_key: None,
+        };
+        assert!(
+            matches!(
+                resp_500.error("https://relay.example/sendMessage"),
+                MessageBoxError::Http(500, _)
+            ),
+            "oversized non-2xx body must not be parsed into RelayError"
+        );
+
+        let mut headers = HashMap::new();
+        headers.insert("Retry-After".to_string(), "7".to_string());
+        let resp_429 = RelayResponse {
+            status: 429,
+            headers,
+            body: big_json.into_bytes(),
+            server_identity_key: None,
+        };
+        match resp_429.error("https://relay.example/sendMessage") {
+            MessageBoxError::RateLimited(r) => assert_eq!(r.retry_after, Duration::from_secs(7)),
+            other => panic!("expected RateLimited for 429 with oversized body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_auth_error_anchors_unsigned_429_and_rejects_false_positives() {
+        let unsigned_429 = bsv::auth::AuthError::TransportError(
+            "HTTP 429 Too Many Requests from https://relay.example/sendMessage without valid BSV authentication".to_string(),
+        );
+        assert!(matches!(
+            classify_auth_error(unsigned_429),
+            MessageBoxError::RateLimited(_)
+        ));
+
+        // URL or body mentioning "http 429" or "status 429" mid-message must NOT
+        // be misclassified as RateLimited.
+        let false_pos_url = bsv::auth::AuthError::TransportError(
+            "HTTP 500 Internal Server Error from https://example.com/status%20429/http%20429"
+                .to_string(),
+        );
+        assert!(matches!(
+            classify_auth_error(false_pos_url),
+            MessageBoxError::Auth(_)
+        ));
+
+        let non_transport = bsv::auth::AuthError::InvalidSignature(
+            "HTTP 429 fake prefix in non-transport error".to_string(),
+        );
+        assert!(matches!(
+            classify_auth_error(non_transport),
+            MessageBoxError::Auth(_)
+        ));
     }
 }
 

@@ -21,6 +21,10 @@ use crate::types::{IncomingPayment, ListMessagesOptions, PaymentCustomInstructio
 
 /// Maximum valid BSV supply in satoshis (21 million BSV).
 pub(crate) const MAX_BSV_SATOSHIS: u64 = 2_100_000_000_000_000;
+/// Maximum accepted raw byte size of an embedded delivery / notification
+/// payment BEEF transaction (32 MiB, matching TS `MessageBoxClient.ts`
+/// `MAX_PAYMENT_BEEF_BYTES`). Distinct from the 64 MiB PeerPay token limit
+/// (`crate::types::MAX_PAYMENT_TRANSACTION_BYTES`).
 pub(crate) const MAX_PAYMENT_TX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_PAYMENT_OUTPUTS: usize = 101;
 pub(crate) const MAX_PAYMENT_DESCRIPTION_BYTES: usize = 50;
@@ -822,6 +826,52 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         .await
     }
 
+    /// Create (or reuse a previously minted) PeerPay payment token keyed by
+    /// `cache_key` and deliver it to `recipient`'s `payment_inbox`.
+    ///
+    /// If `create_payment_token` succeeds but relay `send_message` fails, the
+    /// minted token stays cached in `self.pending_payment_tokens` (bounded
+    /// in-process cache) so an in-process retry re-delivers the exact same
+    /// signed transaction instead of minting a duplicate on-chain spend.
+    ///
+    /// Validates `host` against any pinned relay identity before minting or
+    /// delivering.
+    pub(crate) async fn send_payment_with_token_cache(
+        &self,
+        cache_key: &str,
+        recipient: &str,
+        amount: u64,
+        host: Option<&str>,
+    ) -> Result<String, MessageBoxError> {
+        if let Some(explicit) = host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
+        let cached = crate::client::lock_ids(&self.pending_payment_tokens).get(cache_key);
+        let token = match cached {
+            Some(cached) => cached,
+            None => {
+                let minted = self.create_payment_token(recipient, amount).await?;
+                crate::client::lock_ids(&self.pending_payment_tokens)
+                    .insert(cache_key.to_string(), minted.clone());
+                minted
+            }
+        };
+        let token_json = serde_json::to_string(&token)?;
+        let msg_id = self
+            .send_message(
+                recipient,
+                "payment_inbox",
+                &token_json,
+                false,
+                false,
+                None,
+                host,
+            )
+            .await?;
+        crate::client::lock_ids(&self.pending_payment_tokens).remove(cache_key);
+        Ok(msg_id)
+    }
+
     /// Send a payment to `recipient` over WebSocket with HTTP fallback.
     ///
     /// Creates a payment token via `create_payment_token`, serializes it as JSON,
@@ -836,6 +886,26 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         recipient: &str,
         amount: u64,
     ) -> Result<String, MessageBoxError> {
+        self.send_live_payment_to_host(recipient, amount, None)
+            .await
+    }
+
+    /// Send a payment to `recipient` over WebSocket with HTTP fallback,
+    /// optionally targeting an explicit MessageBox host instead of overlay
+    /// host resolution.
+    ///
+    /// Validates `override_host` against any pinned relay identity before
+    /// creating a transaction so a pinned client never mints a payment for a
+    /// refused host.
+    pub async fn send_live_payment_to_host(
+        &self,
+        recipient: &str,
+        amount: u64,
+        override_host: Option<&str>,
+    ) -> Result<String, MessageBoxError> {
+        if let Some(explicit) = override_host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
         let token = self.create_payment_token(recipient, amount).await?;
         let token_json = serde_json::to_string(&token)?;
         let delivery = self
@@ -846,7 +916,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 false,
                 false,
                 None,
-                None,
+                override_host,
             )
             .await?;
         Ok(delivery.message_id().to_string())
@@ -862,6 +932,24 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         &self,
         on_payment: Arc<dyn Fn(IncomingPayment) + Send + Sync>,
     ) -> Result<(), MessageBoxError> {
+        self.listen_for_live_payments_on_host(on_payment, None)
+            .await
+    }
+
+    /// Subscribe to live payment notifications on `payment_inbox`, optionally
+    /// targeting an explicit MessageBox host.
+    ///
+    /// A pinned client refuses another host with
+    /// [`MessageBoxError::RelayHostRefused`] before opening a socket or
+    /// subscribing.
+    pub async fn listen_for_live_payments_on_host(
+        &self,
+        on_payment: Arc<dyn Fn(IncomingPayment) + Send + Sync>,
+        override_host: Option<&str>,
+    ) -> Result<(), MessageBoxError> {
+        if let Some(explicit) = override_host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
         let my_identity_key = self.get_identity_key().await?;
         let wrapper: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
             if let Ok(token) = serde_json::from_str::<PaymentToken>(&msg.body) {
@@ -880,7 +968,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             }
         });
 
-        self.listen_for_live_messages("payment_inbox", wrapper, None)
+        self.listen_for_live_messages("payment_inbox", wrapper, override_host)
             .await
     }
 
@@ -1020,19 +1108,56 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     ///   process restarts MUST record `message_id` on `PartialCompletion` and
     ///   only retry [`Self::acknowledge_message`].
     pub async fn reject_payment(&self, payment: &IncomingPayment) -> Result<(), MessageBoxError> {
+        self.reject_payment_inner(payment, None).await
+    }
+
+    /// Reject a received payment on one explicitly selected MessageBox host.
+    ///
+    /// A pinned client refuses another host with [`MessageBoxError::RelayHostRefused`]
+    /// before querying, internalizing, refunding, or acknowledging the payment.
+    pub async fn reject_payment_on_host(
+        &self,
+        payment: &IncomingPayment,
+        host: &str,
+    ) -> Result<(), MessageBoxError> {
+        let host = self.relay_host(Some(host))?;
+        self.reject_payment_inner(payment, Some(host)).await
+    }
+
+    async fn reject_payment_inner(
+        &self,
+        payment: &IncomingPayment,
+        host_override: Option<&str>,
+    ) -> Result<(), MessageBoxError> {
+        let refund_cache_key = format!("refund:{}", payment.message_id);
         let already_refunded =
             crate::client::lock_ids(&self.refunded_payments).contains(&payment.message_id);
-        let fresh = if already_refunded {
+        let has_pending_refund_token =
+            crate::client::lock_ids(&self.pending_payment_tokens).contains(&refund_cache_key);
+        let fresh = if already_refunded || has_pending_refund_token {
             payment.clone()
         } else {
-            self.resolve_fresh_incoming_payment(payment, None).await?
+            self.resolve_fresh_incoming_payment(payment, host_override)
+                .await?
         };
         let sender = fresh.sender.clone();
         let message_id = fresh.message_id.clone();
         self.reject_payment_with(
             &fresh,
-            |amount| async move { self.send_payment(&sender, amount).await.map(|_| ()) },
-            || async move { self.acknowledge_message(vec![message_id], None).await },
+            |amount| async move {
+                self.send_payment_with_token_cache(
+                    &refund_cache_key,
+                    &sender,
+                    amount,
+                    host_override,
+                )
+                .await
+                .map(|_| ())
+            },
+            || async move {
+                self.acknowledge_message(vec![message_id], host_override)
+                    .await
+            },
         )
         .await
     }
@@ -1059,18 +1184,31 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             crate::client::lock_ids(&self.refunded_payments).contains(&payment.message_id);
 
         if !already_refunded {
-            // CRITICAL (P0-1): Always derive the refund amount strictly from the
-            // cryptographically verified on-chain BEEF output, NEVER from the
-            // untrusted JSON `payment.token.amount` field!
-            let verified_amount = self.verify_incoming_payment_tx(payment).await?;
+            let refund_cache_key = format!("refund:{}", payment.message_id);
+            let pending_refund_amount = crate::client::lock_ids(&self.pending_payment_tokens)
+                .get(&refund_cache_key)
+                .map(|tok| tok.amount);
 
-            if verified_amount < 2000 {
-                return acknowledge().await;
+            if let Some(cached_amount) = pending_refund_amount {
+                // Earlier attempt verified, internalized, and minted the refund token
+                // before failing relay delivery; re-deliver the cached token without
+                // re-internalizing or minting a second refund transaction.
+                refund(cached_amount).await?;
+                crate::client::lock_ids(&self.refunded_payments).insert(payment.message_id.clone());
+            } else {
+                // CRITICAL (P0-1): Always derive the refund amount strictly from the
+                // cryptographically verified on-chain BEEF output, NEVER from the
+                // untrusted JSON `payment.token.amount` field!
+                let verified_amount = self.verify_incoming_payment_tx(payment).await?;
+
+                if verified_amount < 2000 {
+                    return acknowledge().await;
+                }
+
+                self.internalize_payment_verified(payment).await?;
+                refund(verified_amount - 1000).await?;
+                crate::client::lock_ids(&self.refunded_payments).insert(payment.message_id.clone());
             }
-
-            self.internalize_payment_verified(payment).await?;
-            refund(verified_amount - 1000).await?;
-            crate::client::lock_ids(&self.refunded_payments).insert(payment.message_id.clone());
         }
 
         acknowledge().await.map_err(|err| {
@@ -1278,13 +1416,14 @@ mod tests {
     type InternalizeObservations =
         Arc<std::sync::Mutex<Vec<(InternalizeActionArgs, Option<String>)>>>;
 
-    /// The last field counts `create_action` calls: payments attempted.
+    /// Field 3 counts `create_action` calls; field 4 enables synthetic BEEF minting.
     #[derive(Clone)]
     struct ArcWallet(
         Arc<ProtoWallet>,
         InternalizeMode,
         InternalizeObservations,
         Arc<std::sync::atomic::AtomicUsize>,
+        bool,
     );
 
     impl ArcWallet {
@@ -1295,11 +1434,18 @@ mod tests {
                 mode,
                 Arc::default(),
                 Arc::default(),
+                false,
             )
         }
 
         fn new() -> Self {
             Self::with_mode(InternalizeMode::Passthrough)
+        }
+
+        fn minting() -> Self {
+            let mut w = Self::with_mode(InternalizeMode::Answer { accepted: true });
+            w.4 = true;
+            w
         }
 
         fn failing_internalize(message: &'static str) -> Self {
@@ -1469,6 +1615,34 @@ mod tests {
             orig: Option<&str>,
         ) -> Result<CreateActionResult, WalletError> {
             self.3.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.4 {
+                use bsv::script::LockingScript;
+                use bsv::transaction::beef::BEEF_V2;
+                use bsv::transaction::{Beef, Transaction, TransactionOutput};
+
+                let mut tx = Transaction::new();
+                for out in args.outputs.as_deref().unwrap_or(&[]) {
+                    let locking_script =
+                        LockingScript::from_binary(out.locking_script.as_deref().unwrap_or(&[]));
+                    tx.outputs.push(TransactionOutput {
+                        satoshis: Some(out.satoshis),
+                        locking_script,
+                        change: false,
+                    });
+                }
+                let raw = tx.to_bytes().expect("tx bytes");
+                let mut beef = Beef::new(BEEF_V2);
+                beef.merge_raw_tx(&raw, None).expect("merge_raw_tx");
+                let mut beef_bytes = Vec::new();
+                beef.to_binary(&mut beef_bytes).expect("beef binary");
+                return Ok(CreateActionResult {
+                    txid: Some("00".repeat(32)),
+                    tx: Some(beef_bytes),
+                    no_send_change: None,
+                    send_with_results: None,
+                    signable_transaction: None,
+                });
+            }
             self.0.create_action(args, orig).await
         }
         async fn sign_action(
@@ -3676,6 +3850,182 @@ mod tests {
             matches!(concurrent, MessageBoxError::Validation(ref m) if m.contains("already in progress")),
             "{concurrent:?}"
         );
+        assert!(observed_wallet.internalize_observations().is_empty());
+    }
+
+    /// #12.4 regression: when `send_payment_with_token_cache` mints a payment
+    /// token and `/sendMessage` transiently fails (HTTP 503), retrying under
+    /// the same cache key re-delivers the exact same serialized `PaymentToken`
+    /// without invoking `create_action` a second time, and evicts the cache
+    /// entry once delivery succeeds.
+    #[tokio::test]
+    async fn send_payment_with_token_cache_reuses_minted_token_across_transient_failure() {
+        use crate::transport::{scripted::RELAY_KEY, HttpTransport, RelayResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakySendRelay {
+            attempts: AtomicUsize,
+            captured_bodies: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HttpTransport for FlakySendRelay {
+            async fn fetch(
+                &self,
+                url: &str,
+                _method: &str,
+                body: Option<Vec<u8>>,
+                _headers: Option<std::collections::HashMap<String, String>>,
+            ) -> Result<RelayResponse, MessageBoxError> {
+                if url.ends_with("/permissions/quote") || url.contains("/permissions/quote?") {
+                    return Ok(RelayResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: br#"{"quote":{"deliveryFee":0,"recipientFee":0,"blocked":false}}"#
+                            .to_vec(),
+                        server_identity_key: Some(RELAY_KEY.to_string()),
+                    });
+                }
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+                let body_str = String::from_utf8(body.unwrap_or_default()).expect("utf8 body");
+                self.captured_bodies
+                    .lock()
+                    .expect("captured_bodies")
+                    .push(body_str);
+                if attempt == 0 {
+                    Ok(RelayResponse {
+                        status: 503,
+                        headers: Default::default(),
+                        body: br#"{"status":"error","description":"relay busy"}"#.to_vec(),
+                        server_identity_key: Some(RELAY_KEY.to_string()),
+                    })
+                } else {
+                    Ok(RelayResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: br#"{"status":"success","messageId":"delivered-msg-1"}"#.to_vec(),
+                        server_identity_key: Some(RELAY_KEY.to_string()),
+                    })
+                }
+            }
+        }
+
+        let relay = Arc::new(FlakySendRelay {
+            attempts: AtomicUsize::new(0),
+            captured_bodies: std::sync::Mutex::new(Vec::new()),
+        });
+        let wallet = ArcWallet::minting();
+        let recipient = wallet.identity_hex().await;
+        let host = "https://relay.example";
+        let client = crate::client::MessageBoxClient::new(
+            host.to_string(),
+            wallet.clone(),
+            None,
+            bsv::services::overlay_tools::Network::Local,
+        )
+        .with_expected_relay_key(RELAY_KEY)
+        .with_transport(relay.clone());
+        client.init_once.set(()).expect("skip advertisement");
+
+        let cache_key = "fulfill:req-transient-1";
+
+        // Attempt 1: mints token once, then fails on HTTP 503.
+        let err = client
+            .send_payment_with_token_cache(cache_key, &recipient, 2500, Some(host))
+            .await
+            .expect_err("first send must fail with 503");
+        assert!(matches!(err, MessageBoxError::Http(503, _)), "{err:?}");
+        assert_eq!(wallet.actions(), 1, "first attempt mints once");
+        assert!(
+            crate::client::lock_ids(&client.pending_payment_tokens).contains(cache_key),
+            "minted token must remain cached after relay failure"
+        );
+
+        // Attempt 2: reuses the cached token without calling create_action again.
+        let msg_id = client
+            .send_payment_with_token_cache(cache_key, &recipient, 2500, Some(host))
+            .await
+            .expect("retry succeeds with cached token");
+        assert_eq!(msg_id, "delivered-msg-1");
+        assert_eq!(
+            wallet.actions(),
+            1,
+            "retry MUST NOT mint a second on-chain transaction"
+        );
+        assert!(
+            !crate::client::lock_ids(&client.pending_payment_tokens).contains(cache_key),
+            "cache entry must be evicted once delivery succeeds"
+        );
+
+        let bodies = relay
+            .captured_bodies
+            .lock()
+            .expect("captured_bodies")
+            .clone();
+        assert_eq!(bodies.len(), 2);
+        let first_val: serde_json::Value = serde_json::from_str(&bodies[0]).expect("json 0");
+        let second_val: serde_json::Value = serde_json::from_str(&bodies[1]).expect("json 1");
+        let first_enc = first_val["message"]["body"].as_str().expect("body 0 str");
+        let second_enc = second_val["message"]["body"].as_str().expect("body 1 str");
+        let first_plain = crate::encryption::decrypt_body(&wallet, first_enc, &recipient, None)
+            .await
+            .expect("decrypt attempt 1");
+        let second_plain = crate::encryption::decrypt_body(&wallet, second_enc, &recipient, None)
+            .await
+            .expect("decrypt attempt 2");
+        assert_eq!(
+            first_plain, second_plain,
+            "retry must re-deliver the exact same serialized PaymentToken"
+        );
+    }
+
+    /// P2-10 regression: host-override PeerPay methods (`send_live_payment_to_host`,
+    /// `listen_for_live_payments_on_host`, `reject_payment_on_host`) enforce
+    /// pinned relay validation before minting or internalizing any payment.
+    #[tokio::test]
+    async fn host_override_payment_methods_refuse_foreign_host_before_touching_wallet() {
+        let wallet = ArcWallet::minting();
+        let recipient = wallet.identity_hex().await;
+        let payment = wallet.incoming_payment(5000).await;
+        let observed_wallet = wallet.clone();
+        let client = crate::client::MessageBoxClient::new(
+            "https://pinned.example".to_string(),
+            wallet,
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_expected_relay_key(
+            "03aa00000000000000000000000000000000000000000000000000000000000001",
+        );
+
+        let err = client
+            .send_live_payment_to_host(&recipient, 1000, Some("https://foreign.example"))
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(err, MessageBoxError::RelayHostRefused(_)),
+            "{err:?}"
+        );
+
+        let err = client
+            .listen_for_live_payments_on_host(Arc::new(|_| {}), Some("https://foreign.example"))
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(err, MessageBoxError::RelayHostRefused(_)),
+            "{err:?}"
+        );
+
+        let err = client
+            .reject_payment_on_host(&payment, "https://foreign.example")
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(err, MessageBoxError::RelayHostRefused(_)),
+            "{err:?}"
+        );
+
+        assert_eq!(observed_wallet.actions(), 0);
         assert!(observed_wallet.internalize_observations().is_empty());
     }
 }

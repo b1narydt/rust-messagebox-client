@@ -3823,16 +3823,13 @@ mod tests {
     fn host_resolution_cache_shrinks_after_churn() {
         let cache = HostResolutionCache::new();
         for i in 0..200 {
-            cache.insert(
-                format!("02{:064x}", i),
-                Some(format!("https://h{i}.example")),
-            );
+            cache.insert(format!("02{i:064x}"), Some(format!("https://h{i}.example")));
         }
         let peak_cap = cache.capacity();
         assert!(peak_cap >= 200, "peak capacity {peak_cap} should cover 200");
 
         for i in 0..200 {
-            cache.invalidate(&format!("02{:064x}", i));
+            cache.invalidate(&format!("02{i:064x}"));
         }
         assert_eq!(cache.len(), 0);
         let shrunk_cap = cache.capacity();
@@ -3842,10 +3839,7 @@ mod tests {
         );
 
         for i in 0..100 {
-            cache.insert(
-                format!("03{:064x}", i),
-                Some(format!("https://r{i}.example")),
-            );
+            cache.insert(format!("03{i:064x}"), Some(format!("https://r{i}.example")));
         }
         cache.clear();
         assert_eq!(cache.len(), 0);

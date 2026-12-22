@@ -46,21 +46,181 @@ pub async fn encrypt_body<W: WalletInterface>(
     Ok(serde_json::json!({"encryptedMessage": b64}).to_string())
 }
 
-/// BRC-78 decrypt an encrypted message body from a sender.
-///
-/// Parses `encrypted_json` expecting `{"encryptedMessage":"<base64>"}`,
-/// base64-decodes the ciphertext, and decrypts using the sender's public key.
-pub async fn decrypt_body<W: WalletInterface>(
+/// Typed field for `"message"` in a relay envelope, distinguishing a JSON string
+/// from any other JSON value (including `null`) while skipping unrelated keys.
+enum MessageField {
+    String(String),
+    Other(serde_json::Value),
+}
+
+/// Typed field for `"encryptedMessage"` in a BRC-78 envelope.
+enum EncryptedField {
+    Base64(String),
+    Invalid,
+}
+
+fn deserialize_present_message<'de, D>(deserializer: D) -> Result<Option<MessageField>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MessageVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for MessageVisitor {
+        type Value = MessageField;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value for message")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(MessageField::String(v.to_string()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(MessageField::String(v))
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(MessageField::Other(serde_json::Value::Bool(v)))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(MessageField::Other(serde_json::Value::Number(v.into())))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(MessageField::Other(serde_json::Value::Number(v.into())))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(MessageField::Other(serde_json::Number::from_f64(v).map_or(
+                serde_json::Value::Null,
+                serde_json::Value::Number,
+            )))
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(MessageField::Other(serde_json::Value::Null))
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(MessageField::Other(serde_json::Value::Null))
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            let v: serde_json::Value =
+                serde::Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+            Ok(MessageField::Other(v))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let v: serde_json::Value =
+                serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            Ok(MessageField::Other(v))
+        }
+    }
+
+    deserializer.deserialize_any(MessageVisitor).map(Some)
+}
+
+fn deserialize_present_encrypted<'de, D>(
+    deserializer: D,
+) -> Result<Option<EncryptedField>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct EncryptedVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for EncryptedVisitor {
+        type Value = EncryptedField;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a base64 string for encryptedMessage")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Base64(v.to_string()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Base64(v))
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Invalid)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Invalid)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Invalid)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Invalid)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Invalid)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(EncryptedField::Invalid)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(EncryptedField::Invalid)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(EncryptedField::Invalid)
+        }
+    }
+
+    deserializer.deserialize_any(EncryptedVisitor).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+struct EnvelopeProbe {
+    #[serde(default, deserialize_with = "deserialize_present_message")]
+    message: Option<MessageField>,
+    #[serde(
+        rename = "encryptedMessage",
+        default,
+        deserialize_with = "deserialize_present_encrypted"
+    )]
+    encrypted_message: Option<EncryptedField>,
+}
+
+#[derive(serde::Deserialize)]
+struct EncryptedBodyOnly {
+    #[serde(
+        rename = "encryptedMessage",
+        default,
+        deserialize_with = "deserialize_present_encrypted"
+    )]
+    encrypted_message: Option<EncryptedField>,
+}
+
+async fn decrypt_base64_ciphertext<W: WalletInterface>(
     wallet: &W,
-    encrypted_json: &str,
+    b64: &str,
     sender_pubkey_hex: &str,
     originator: Option<&str>,
 ) -> Result<String, MessageBoxError> {
-    let v: serde_json::Value = serde_json::from_str(encrypted_json)?;
-    let b64 = v["encryptedMessage"]
-        .as_str()
-        .ok_or_else(|| MessageBoxError::Encryption("missing encryptedMessage field".to_string()))?;
-
     let ciphertext = STANDARD
         .decode(b64)
         .map_err(|e| MessageBoxError::Encryption(format!("base64 decode: {e}")))?;
@@ -94,12 +254,43 @@ pub async fn decrypt_body<W: WalletInterface>(
         .map_err(|e| MessageBoxError::Encryption(format!("utf-8 decode: {e}")))
 }
 
+/// BRC-78 decrypt an encrypted message body from a sender.
+///
+/// Parses `encrypted_json` expecting `{"encryptedMessage":"<base64>"}`,
+/// base64-decodes the ciphertext, and decrypts using the sender's public key.
+pub async fn decrypt_body<W: WalletInterface>(
+    wallet: &W,
+    encrypted_json: &str,
+    sender_pubkey_hex: &str,
+    originator: Option<&str>,
+) -> Result<String, MessageBoxError> {
+    let parsed: EncryptedBodyOnly = serde_json::from_str(encrypted_json)?;
+    let b64 = match parsed.encrypted_message {
+        Some(EncryptedField::Base64(b64)) => b64,
+        _ => {
+            return Err(MessageBoxError::Encryption(
+                "missing encryptedMessage field".to_string(),
+            ));
+        }
+    };
+    decrypt_base64_ciphertext(wallet, &b64, sender_pubkey_hex, originator).await
+}
+
+/// Maximum number of nested `{"message": ...}` envelope wrappers unwrapped by
+/// [`try_decrypt_message`] and [`try_decrypt_message_typed`].
+///
+/// Prevents adversarial deeply nested JSON payloads from exhausting heap/stack
+/// or CPU budget.
+pub const MAX_ENVELOPE_UNWRAP_DEPTH: usize = 8;
+
 /// Try to decrypt a message body, with graceful fallback for plaintext.
 ///
 /// Handles three cases (matching TS `listMessagesLite` lines 1442-1452):
-/// 1. JSON with a `"message"` wrapper key: unwrap first, then check inner content.
+/// 1. JSON with a `"message"` wrapper key: unwrap iteratively up to
+///    [`MAX_ENVELOPE_UNWRAP_DEPTH`] layers, then check inner content.
 /// 2. JSON with `"encryptedMessage"` key: decrypt.
-/// 3. Anything else (no encryptedMessage key, or not JSON): return original body unchanged.
+/// 3. Anything else (no encryptedMessage key, not JSON, or depth exceeded):
+///    return the body unchanged.
 ///
 /// Does NOT panic on parse failure — always returns a String.
 ///
@@ -111,35 +302,9 @@ pub async fn try_decrypt_message<W: WalletInterface>(
     sender_pubkey_hex: &str,
     originator: Option<&str>,
 ) -> String {
-    // Try to parse as JSON and inspect the content
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
-        // Case 1: payment envelope wrapper — unwrap and recurse into inner content
-        if let Some(inner) = v.get("message") {
-            let inner_str = if inner.is_string() {
-                inner.as_str().unwrap().to_string()
-            } else {
-                inner.to_string()
-            };
-            // Recursively handle the unwrapped inner body
-            return Box::pin(try_decrypt_message(
-                wallet,
-                &inner_str,
-                sender_pubkey_hex,
-                originator,
-            ))
-            .await;
-        }
-
-        // Case 2: encrypted body
-        if v.get("encryptedMessage").is_some() {
-            return decrypt_body(wallet, raw_body, sender_pubkey_hex, originator)
-                .await
-                .unwrap_or_else(|_| raw_body.to_string());
-        }
-    }
-
-    // Case 3: plaintext passthrough (ENC-04)
-    raw_body.to_string()
+    try_decrypt_message_typed(wallet, raw_body, sender_pubkey_hex, originator)
+        .await
+        .into_body()
 }
 
 /// Outcome of [`try_decrypt_message_typed`] — distinguishes a body that genuinely
@@ -169,6 +334,7 @@ pub enum DecryptOutcome {
 impl DecryptOutcome {
     /// The recovered/passthrough body string, regardless of authenticity. Equals
     /// exactly what [`try_decrypt_message`] returns for the same inputs.
+    #[must_use]
     pub fn into_body(self) -> String {
         match self {
             DecryptOutcome::Decrypted(s) | DecryptOutcome::Plaintext(s) => s,
@@ -176,6 +342,7 @@ impl DecryptOutcome {
     }
 
     /// `true` iff the body genuinely AEAD-decrypted (the `Decrypted` variant).
+    #[must_use]
     pub fn is_authenticated(&self) -> bool {
         matches!(self, DecryptOutcome::Decrypted(_))
     }
@@ -185,9 +352,10 @@ impl DecryptOutcome {
 /// body genuinely AEAD-decrypted.
 ///
 /// Returns [`DecryptOutcome::Decrypted`] ONLY when the encrypted-envelope branch
-/// (`{"encryptedMessage":...}`) ran AND `decrypt_body` returned `Ok`. Returns
-/// [`DecryptOutcome::Plaintext`] for the Case-3 non-encrypted passthrough AND for
-/// the Case-2 decrypt-failure fail-open branch.
+/// (`{"encryptedMessage":...}`) ran AND decryption returned `Ok`. Returns
+/// [`DecryptOutcome::Plaintext`] for the Case-3 non-encrypted passthrough, for
+/// the Case-2 decrypt-failure fail-open branch, or if nested `"message"` wrappers
+/// exceed [`MAX_ENVELOPE_UNWRAP_DEPTH`].
 ///
 /// The returned body string is byte-for-byte identical to [`try_decrypt_message`]
 /// for the same inputs, so this is a strict superset — callers that only need the
@@ -198,35 +366,63 @@ pub async fn try_decrypt_message_typed<W: WalletInterface>(
     sender_pubkey_hex: &str,
     originator: Option<&str>,
 ) -> DecryptOutcome {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
-        // Case 1: payment envelope wrapper — unwrap and recurse. Authenticity of
-        // the OUTER wrapper is irrelevant; the inner recursion decides.
-        if let Some(inner) = v.get("message") {
-            let inner_str = if inner.is_string() {
-                inner.as_str().unwrap().to_string()
-            } else {
-                inner.to_string()
-            };
-            return Box::pin(try_decrypt_message_typed(
-                wallet,
-                &inner_str,
-                sender_pubkey_hex,
-                originator,
-            ))
-            .await;
+    let mut current = std::borrow::Cow::Borrowed(raw_body);
+
+    for _ in 0..=MAX_ENVELOPE_UNWRAP_DEPTH {
+        if !current.trim_start().starts_with('{') {
+            return DecryptOutcome::Plaintext(current.into_owned());
+        }
+        let Ok(probe) = serde_json::from_str::<EnvelopeProbe>(current.as_ref()) else {
+            return DecryptOutcome::Plaintext(current.into_owned());
+        };
+
+        // Case 1: payment envelope wrapper — unwrap iteratively up to
+        // MAX_ENVELOPE_UNWRAP_DEPTH layers.
+        if let Some(inner) = probe.message {
+            match inner {
+                MessageField::String(s) => {
+                    current = std::borrow::Cow::Owned(s);
+                    continue;
+                }
+                MessageField::Other(val) => {
+                    let is_envelope_object = matches!(
+                        &val,
+                        serde_json::Value::Object(map)
+                            if map.contains_key("message")
+                                || map.contains_key("encryptedMessage")
+                    );
+                    let serialized = val.to_string();
+                    if is_envelope_object {
+                        current = std::borrow::Cow::Owned(serialized);
+                        continue;
+                    }
+                    return DecryptOutcome::Plaintext(serialized);
+                }
+            }
         }
 
-        // Case 2: encrypted body — Decrypted only on a genuine Ok, else fail-open Plaintext.
-        if v.get("encryptedMessage").is_some() {
-            return match decrypt_body(wallet, raw_body, sender_pubkey_hex, originator).await {
-                Ok(plaintext) => DecryptOutcome::Decrypted(plaintext),
-                Err(_) => DecryptOutcome::Plaintext(raw_body.to_string()),
+        // Case 2: encrypted body — decrypt directly from the already-parsed
+        // base64 field without re-parsing JSON.
+        if let Some(encrypted) = probe.encrypted_message {
+            return match encrypted {
+                EncryptedField::Base64(b64) => {
+                    match decrypt_base64_ciphertext(wallet, &b64, sender_pubkey_hex, originator)
+                        .await
+                    {
+                        Ok(plaintext) => DecryptOutcome::Decrypted(plaintext),
+                        Err(_) => DecryptOutcome::Plaintext(current.into_owned()),
+                    }
+                }
+                EncryptedField::Invalid => DecryptOutcome::Plaintext(current.into_owned()),
             };
         }
+
+        // Case 3: JSON without wrapper or ciphertext — plaintext passthrough.
+        return DecryptOutcome::Plaintext(current.into_owned());
     }
 
-    // Case 3: plaintext passthrough — not authenticated.
-    DecryptOutcome::Plaintext(raw_body.to_string())
+    // Exceeded MAX_ENVELOPE_UNWRAP_DEPTH — fail closed as unauthenticated plaintext.
+    DecryptOutcome::Plaintext(current.into_owned())
 }
 
 /// Generate a deterministic HMAC-based message ID for idempotency.
@@ -269,8 +465,7 @@ pub async fn generate_message_id<W: WalletInterface>(
         .await
         .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
 
-    // Hex-encode matching TS: Array.from(hmac).map(b => b.toString(16).padStart(2,'0')).join('')
-    Ok(result.hmac.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex::encode(&result.hmac))
 }
 
 #[cfg(test)]
@@ -510,5 +705,60 @@ mod tests {
             .expect("second call");
 
         assert_eq!(id1, id2, "same inputs must produce same HMAC");
+    }
+
+    #[tokio::test]
+    async fn try_decrypt_depth_bomb_terminates_and_fails_closed() {
+        let sender = make_wallet();
+        let receiver = make_wallet();
+        let sender_pk = identity_hex(&sender).await;
+        let receiver_pk = identity_hex(&receiver).await;
+
+        let encrypted = encrypt_body(&sender, "hidden payload", &receiver_pk, None)
+            .await
+            .expect("encrypt");
+
+        // Wrap in more than MAX_ENVELOPE_UNWRAP_DEPTH layers.
+        let mut payload = encrypted;
+        for _ in 0..(MAX_ENVELOPE_UNWRAP_DEPTH + 10) {
+            payload = serde_json::json!({"message": payload}).to_string();
+        }
+
+        let outcome = try_decrypt_message_typed(&receiver, &payload, &sender_pk, None).await;
+        assert!(
+            !outcome.is_authenticated(),
+            "depth-exceeded nested envelope must not authenticate"
+        );
+    }
+
+    /// P2-1: non-envelope JSON objects under `"message"` short-circuit as plaintext
+    /// without redundant re-parsing, while object values carrying `"encryptedMessage"`
+    /// still unwrap and authenticate.
+    #[tokio::test]
+    async fn try_decrypt_short_circuits_non_envelope_object_and_decrypts_nested_object() {
+        let sender = make_wallet();
+        let receiver = make_wallet();
+        let sender_pk = identity_hex(&sender).await;
+        let receiver_pk = identity_hex(&receiver).await;
+
+        let plain_obj = serde_json::json!({"message": {"foo": "bar", "n": 42}}).to_string();
+        let plain_outcome =
+            try_decrypt_message_typed(&receiver, &plain_obj, &sender_pk, None).await;
+        assert_eq!(
+            plain_outcome,
+            DecryptOutcome::Plaintext(serde_json::json!({"foo": "bar", "n": 42}).to_string())
+        );
+
+        let encrypted = encrypt_body(&sender, "nested secret", &receiver_pk, None)
+            .await
+            .expect("encrypt");
+        let encrypted_val: serde_json::Value = serde_json::from_str(&encrypted).expect("json");
+        let wrapped_obj = serde_json::json!({"message": encrypted_val}).to_string();
+        let dec_outcome =
+            try_decrypt_message_typed(&receiver, &wrapped_obj, &sender_pk, None).await;
+        assert_eq!(
+            dec_outcome,
+            DecryptOutcome::Decrypted("nested secret".to_string())
+        );
     }
 }

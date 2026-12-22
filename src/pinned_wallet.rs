@@ -24,6 +24,7 @@
 //! error it causes, because it never sees the token.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -33,15 +34,33 @@ use bsv::wallet::interfaces::*;
 use bsv::wallet::types::CounterpartyType;
 
 use crate::error::MessageBoxError;
-use crate::transport::{normalize_identity_key, HttpTransport, RelayResponse};
+use crate::transport::{normalize_identity_key, HttpTransport, PinStore, RelayResponse};
 use crate::websocket::CertificateProvider;
+
+/// How [`PinnedWallet`] resolves the expected relay identity key.
+#[derive(Clone)]
+enum PinPolicy {
+    /// No pin — delegates every call unchanged.
+    None,
+    /// Fixed single-relay pin (e.g. `with_expected_relay_key` or WebSocket dial).
+    Static(String),
+    /// Dynamic per-origin pin backed by shared explicit + TOFU [`PinStore`]s.
+    ///
+    /// On Request #1 (before TOFU is populated) this yields `None`, allowing the
+    /// initial handshake to proceed on the same `AuthPeer` that Request #2+ will
+    /// reuse once the TOFU pin is recorded.
+    DynamicOrigin {
+        origin: String,
+        explicit_pins: Arc<PinStore>,
+        tofu_pins: Arc<PinStore>,
+    },
+}
 
 /// The caller's wallet, as handed to the relay auth channel.
 #[derive(Clone)]
 pub(crate) struct PinnedWallet<W> {
     inner: W,
-    /// The relay identity pin, normalised. `None` delegates every call.
-    pin: Option<String>,
+    policy: PinPolicy,
     /// What the text of every refusal for a server other than the pin
     /// carries, followed by that server's key (hex). It holds a random token,
     /// so text from the network cannot contain it.
@@ -50,36 +69,88 @@ pub(crate) struct PinnedWallet<W> {
 
 impl<W> PinnedWallet<W> {
     pub(crate) fn new(inner: W, pin: Option<String>) -> Self {
-        let token: String = rand::random::<[u8; 16]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let marker = format!("the relay pin [{token}] refuses server ").into();
-        Self { inner, pin, marker }
+        let policy = match pin {
+            Some(p) => PinPolicy::Static(p),
+            None => PinPolicy::None,
+        };
+        Self::with_policy(inner, policy)
     }
 
-    /// Whether the pin allows proving a certificate to, or signing for, the
-    /// server `peer` (hex).
-    fn may_answer(&self, peer: &str) -> bool {
-        self.pin
-            .as_ref()
-            .is_none_or(|pin| normalize_identity_key(peer) == *pin)
+    pub(crate) fn for_origin(
+        inner: W,
+        origin: String,
+        explicit_pins: Arc<PinStore>,
+        tofu_pins: Arc<PinStore>,
+    ) -> Self {
+        Self::with_policy(
+            inner,
+            PinPolicy::DynamicOrigin {
+                origin,
+                explicit_pins,
+                tofu_pins,
+            },
+        )
+    }
+
+    fn with_policy(inner: W, policy: PinPolicy) -> Self {
+        let token = hex::encode(rand::random::<[u8; 16]>());
+        let marker = format!("the relay pin [{token}] refuses server ").into();
+        Self {
+            inner,
+            policy,
+            marker,
+        }
+    }
+
+    /// Resolve the active pin, if any.
+    fn current_pin(&self) -> Option<String> {
+        match &self.policy {
+            PinPolicy::None => None,
+            PinPolicy::Static(pin) => Some(pin.clone()),
+            PinPolicy::DynamicOrigin {
+                origin,
+                explicit_pins,
+                tofu_pins,
+            } => explicit_pins.get(origin).or_else(|| tofu_pins.get(origin)),
+        }
+    }
+
+    /// Human-readable description of the active pinning policy whenever this
+    /// wallet guards a relay auth channel (`Static` or `DynamicOrigin`, even
+    /// before Request #1 populates TOFU). Returns `None` only for `PinPolicy::None`.
+    fn enforced_pin_label(&self) -> Option<String> {
+        match &self.policy {
+            PinPolicy::None => None,
+            PinPolicy::Static(pin) => Some(pin.clone()),
+            PinPolicy::DynamicOrigin { origin, .. } => Some(
+                self.current_pin()
+                    .unwrap_or_else(|| format!("origin {origin} (pre-TOFU)")),
+            ),
+        }
+    }
+
+    /// Check whether the current pin allows proving a certificate to, or
+    /// signing for, `peer` (hex). Returns `Err(expected_pin)` when refused.
+    fn check_peer(&self, peer: &str) -> Result<(), String> {
+        match self.current_pin() {
+            None => Ok(()),
+            Some(pin) if normalize_identity_key(peer) == pin => Ok(()),
+            Some(pin) => Err(pin),
+        }
     }
 
     /// The text of a refusal of `what` for the server `peer`.
-    fn refusal_text(&self, what: &str, peer: &str) -> String {
+    fn refusal_text(&self, what: &str, peer: &str, expected: &str) -> String {
         format!(
-            "{what} refused: {}{peer}; the client is pinned to relay {}",
+            "{what} refused: {}{peer}; the client is pinned to relay {expected}",
             self.marker,
-            self.pin.as_deref().unwrap_or_default()
         )
     }
 
     /// The error for a call the pin refuses.
-    fn refused_by_pin(&self, what: &str) -> WalletError {
+    fn refused_by_pin(&self, what: &str, expected: &str) -> WalletError {
         WalletError::Internal(format!(
-            "{what} refused: the client is pinned to relay {}",
-            self.pin.as_deref().unwrap_or_default()
+            "{what} refused: the client is pinned to relay {expected}",
         ))
     }
 
@@ -87,10 +158,14 @@ impl<W> PinnedWallet<W> {
     /// auth channel failure whose own text carries this wallet's refusal: the
     /// server it names had proved a key other than the pin. Any other error
     /// unchanged.
+    ///
+    /// Parses `self.marker` even if a dynamic pin was cleared/evicted between
+    /// `check_peer` and `classify`, so the internal random marker token never
+    /// leaks into user-facing errors.
     pub(crate) fn classify(&self, error: MessageBoxError) -> MessageBoxError {
-        let Some(pin) = &self.pin else {
+        if matches!(self.policy, PinPolicy::None) {
             return error;
-        };
+        }
         let (MessageBoxError::Auth(text) | MessageBoxError::WebSocket(text)) = &error else {
             return error;
         };
@@ -101,10 +176,17 @@ impl<W> PinnedWallet<W> {
         if peer.is_empty() {
             return error;
         }
-        MessageBoxError::RelayIdentityMismatch {
-            expected: pin.clone(),
-            observed: Some(normalize_identity_key(&peer)),
-        }
+        let expected = self.current_pin().unwrap_or_else(|| {
+            rest.split_once("; the client is pinned to relay ")
+                .map(|(_, tail)| {
+                    tail.chars()
+                        .take_while(char::is_ascii_hexdigit)
+                        .collect::<String>()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "<evicted-pin>".to_string())
+        });
+        MessageBoxError::relay_identity_mismatch(expected, Some(normalize_identity_key(&peer)))
     }
 
     /// `provider`, refusing without calling it any verifier but the pinned
@@ -113,13 +195,13 @@ impl<W> PinnedWallet<W> {
     where
         W: Clone + Send + Sync + 'static,
     {
-        if self.pin.is_none() {
+        if matches!(self.policy, PinPolicy::None) {
             return provider;
         }
         let guard = self.clone();
         Arc::new(move |verifier, requested| {
-            if !guard.may_answer(&verifier) {
-                let message = guard.refusal_text("certificate request", &verifier);
+            if let Err(expected) = guard.check_peer(&verifier) {
+                let message = guard.refusal_text("certificate request", &verifier, &expected);
                 return Box::pin(async move { Err(message) });
             }
             provider(verifier, requested)
@@ -137,7 +219,7 @@ where
         args: CreateActionArgs,
         orig: Option<&str>,
     ) -> Result<CreateActionResult, WalletError> {
-        if let Some(pin) = &self.pin {
+        if let Some(pin) = self.enforced_pin_label() {
             return Err(WalletError::Internal(format!(
                 "the client is pinned to relay {pin}: the relay auth channel never pays"
             )));
@@ -150,10 +232,12 @@ where
         orig: Option<&str>,
     ) -> Result<ProveCertificateResult, WalletError> {
         let verifier = args.verifier.to_der_hex();
-        if !self.may_answer(&verifier) {
-            return Err(WalletError::Internal(
-                self.refusal_text("certificate proof", &verifier),
-            ));
+        if let Err(expected) = self.check_peer(&verifier) {
+            return Err(WalletError::Internal(self.refusal_text(
+                "certificate proof",
+                &verifier,
+                &expected,
+            )));
         }
         self.inner.prove_certificate(args, orig).await
     }
@@ -169,8 +253,12 @@ where
             &args.counterparty.public_key,
         ) {
             let peer = peer.to_der_hex();
-            if !self.may_answer(&peer) {
-                return Err(WalletError::Internal(self.refusal_text("signature", &peer)));
+            if let Err(expected) = self.check_peer(&peer) {
+                return Err(WalletError::Internal(self.refusal_text(
+                    "signature",
+                    &peer,
+                    &expected,
+                )));
             }
         }
         self.inner.create_signature(args, orig).await
@@ -180,8 +268,8 @@ where
         args: RevealCounterpartyKeyLinkageArgs,
         orig: Option<&str>,
     ) -> Result<RevealCounterpartyKeyLinkageResult, WalletError> {
-        if self.pin.is_some() {
-            return Err(self.refused_by_pin("key linkage"));
+        if let Some(pin) = self.enforced_pin_label() {
+            return Err(self.refused_by_pin("key linkage", &pin));
         }
         self.inner.reveal_counterparty_key_linkage(args, orig).await
     }
@@ -190,8 +278,8 @@ where
         args: RevealSpecificKeyLinkageArgs,
         orig: Option<&str>,
     ) -> Result<RevealSpecificKeyLinkageResult, WalletError> {
-        if self.pin.is_some() {
-            return Err(self.refused_by_pin("key linkage"));
+        if let Some(pin) = self.enforced_pin_label() {
+            return Err(self.refused_by_pin("key linkage", &pin));
         }
         self.inner.reveal_specific_key_linkage(args, orig).await
     }
@@ -347,20 +435,22 @@ where
     }
 }
 
-/// `AuthFetch` on a [`PinnedWallet`]. A request that fails because the wallet
-/// refused a proof or a signature for a server that proved another key fails
-/// with [`MessageBoxError::RelayIdentityMismatch`], and the `AuthFetch` is
-/// replaced with a fresh one.
+/// `AuthFetch` on a [`PinnedWallet`]. Lazily initializes the underlying
+/// `AuthFetch` on first use. A request that fails because the wallet refused a
+/// proof or a signature for a server that proved another key fails with
+/// [`MessageBoxError::RelayIdentityMismatch`], and clears the cached
+/// `AuthFetch` so the next request handshakes fresh.
 ///
 /// `AuthFetch` keeps the server it handshook with for each base URL and drops
 /// it only on a stale session. Kept, a refused server would be refused on every
-/// later request there, even once the pinned relay answers at that URL; the
-/// fresh `AuthFetch` handshakes again.
+/// later request there, even once the pinned relay answers at that URL; clearing
+/// it ensures the next attempt handshakes again without eagerly allocating a
+/// replacement if the caller stops retrying.
 pub(crate) struct PinnedFetch<W>
 where
     W: WalletInterface + Clone + Send + Sync + 'static,
 {
-    fetch: std::sync::RwLock<Arc<AuthFetch<PinnedWallet<W>>>>,
+    fetch: std::sync::RwLock<Option<Arc<AuthFetch<PinnedWallet<W>>>>>,
     wallet: PinnedWallet<W>,
 }
 
@@ -370,9 +460,24 @@ where
 {
     pub(crate) fn new(wallet: PinnedWallet<W>) -> Self {
         Self {
-            fetch: std::sync::RwLock::new(Arc::new(AuthFetch::new(wallet.clone()))),
+            fetch: std::sync::RwLock::new(None),
             wallet,
         }
+    }
+
+    pub(crate) fn get_or_init_fetch(&self) -> Arc<AuthFetch<PinnedWallet<W>>> {
+        if let Some(existing) = self
+            .fetch
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            return existing;
+        }
+        let mut slot = self.fetch.write().unwrap_or_else(|p| p.into_inner());
+        slot.get_or_insert_with(|| Arc::new(AuthFetch::new(self.wallet.clone())))
+            .clone()
     }
 }
 
@@ -388,19 +493,154 @@ where
         body: Option<Vec<u8>>,
         headers: Option<HashMap<String, String>>,
     ) -> Result<RelayResponse, MessageBoxError> {
-        let fetch = self.fetch.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let fetch = self.get_or_init_fetch();
         let error = match HttpTransport::fetch(fetch.as_ref(), url, method, body, headers).await {
             Ok(answer) => return Ok(answer),
             Err(e) => self.wallet.classify(e),
         };
-        if matches!(error, MessageBoxError::RelayIdentityMismatch { .. }) {
+        if matches!(error, MessageBoxError::RelayIdentityMismatch(_)) {
             let mut current = self.fetch.write().unwrap_or_else(|p| p.into_inner());
-            // Another request may have replaced it already.
-            if Arc::ptr_eq(&current, &fetch) {
-                *current = Arc::new(AuthFetch::new(self.wallet.clone()));
+            // Another request may have cleared/replaced it already.
+            if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &fetch)) {
+                *current = None;
             }
         }
         Err(error)
+    }
+}
+
+/// Maximum number of per-origin [`PinnedFetch`] instances cached by
+/// [`OriginPinnedFetch`].
+const MAX_ORIGIN_FETCHERS: usize = 64;
+
+struct OriginFetcherEntry<W>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    fetch: Arc<PinnedFetch<W>>,
+    last_used: AtomicU64,
+}
+
+type OriginFetchMap<W> = HashMap<String, OriginFetcherEntry<W>>;
+
+/// Multi-host `AuthFetch` transport that routes every origin through a SINGLE
+/// unified [`PinnedFetch`] backed by a dynamic [`PinnedWallet::for_origin`]
+/// sharing `explicit_pins` and `tofu_pins` from Request #1 onward.
+///
+/// Request #1 (pre-TOFU) and Request #2+ (post-TOFU) share the exact same
+/// `PinnedFetch`, `AuthFetch`, `AuthPeer`, BRC-103 session, and HTTP client —
+/// eliminating both the orphaned `default_fetch` `AuthPeer` and duplicate
+/// handshake/client allocation, while enforcing identity pinning **before**
+/// `AuthFetch` signs a request, proves certificates, or attempts a 402 payment.
+pub(crate) struct OriginPinnedFetch<W>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    wallet: W,
+    primary_origin: Option<String>,
+    explicit_pins: Arc<PinStore>,
+    tofu_pins: Arc<PinStore>,
+    fetchers: std::sync::RwLock<OriginFetchMap<W>>,
+    clock: AtomicU64,
+}
+
+impl<W> OriginPinnedFetch<W>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    pub(crate) fn new(
+        wallet: W,
+        primary_origin: Option<String>,
+        explicit_pins: Arc<PinStore>,
+        tofu_pins: Arc<PinStore>,
+    ) -> Self {
+        Self {
+            wallet,
+            primary_origin,
+            explicit_pins,
+            tofu_pins,
+            fetchers: std::sync::RwLock::new(HashMap::new()),
+            clock: AtomicU64::new(1),
+        }
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn fetcher_for_origin(&self, origin: &str) -> Arc<PinnedFetch<W>> {
+        if let Some(entry) = self
+            .fetchers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(origin)
+        {
+            entry.last_used.store(self.tick(), Ordering::Relaxed);
+            return entry.fetch.clone();
+        }
+        let mut cache = self.fetchers.write().unwrap_or_else(|p| p.into_inner());
+        let now = self.tick();
+        if let Some(existing) = cache.get(origin) {
+            existing.last_used.store(now, Ordering::Relaxed);
+            return existing.fetch.clone();
+        }
+        if cache.len() >= MAX_ORIGIN_FETCHERS {
+            let evict_key = cache
+                .iter()
+                .filter(|(k, _)| self.primary_origin.as_deref() != Some(k.as_str()))
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                .or_else(|| {
+                    cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = evict_key {
+                cache.remove(&evict_key);
+            }
+        }
+        let origin_owned = origin.to_string();
+        let wallet = PinnedWallet::for_origin(
+            self.wallet.clone(),
+            origin_owned.clone(),
+            self.explicit_pins.clone(),
+            self.tofu_pins.clone(),
+        );
+        let fetch = Arc::new(PinnedFetch::new(wallet));
+        cache.insert(
+            origin_owned,
+            OriginFetcherEntry {
+                fetch: fetch.clone(),
+                last_used: AtomicU64::new(now),
+            },
+        );
+        fetch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fetcher_count(&self) -> usize {
+        self.fetchers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+#[async_trait]
+impl<W> HttpTransport for OriginPinnedFetch<W>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    async fn fetch(
+        &self,
+        url: &str,
+        method: &str,
+        body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>,
+    ) -> Result<RelayResponse, MessageBoxError> {
+        let origin = crate::transport::url_origin(url);
+        let fetch = self.fetcher_for_origin(&origin);
+        fetch.fetch(url, method, body, headers).await
     }
 }
 
@@ -482,8 +722,8 @@ mod tests {
         match wallet.classify(MessageBoxError::Auth(format!(
             "handshake failed: {refused}"
         ))) {
-            MessageBoxError::RelayIdentityMismatch { observed, .. } => {
-                assert_eq!(observed, Some(server.to_der_hex()));
+            MessageBoxError::RelayIdentityMismatch(err) => {
+                assert_eq!(err.observed, Some(server.to_der_hex()));
             }
             other => panic!("expected the pin mismatch, got {other:?}"),
         }
@@ -522,7 +762,7 @@ mod tests {
 
         // Another wallet's marker is not this wallet's.
         let other = pinned_to(&key(2));
-        let theirs = other.refusal_text("signature", &key(3).to_der_hex());
+        let theirs = other.refusal_text("signature", &key(3).to_der_hex(), &key(2).to_der_hex());
         let read = wallet.classify(MessageBoxError::Auth(theirs));
         assert!(matches!(read, MessageBoxError::Auth(_)), "{read:?}");
 
@@ -611,5 +851,205 @@ mod tests {
             matches!(delegated, Err(WalletError::NotImplemented(_))),
             "{delegated:?}"
         );
+    }
+
+    /// F-03: OriginPinnedFetch must route Request #1 (pre-TOFU) and Request #2
+    /// (post-TOFU) through the EXACT SAME PinnedFetch + AuthFetch instance,
+    /// while dynamically enforcing the TOFU pin on Request #2.
+    #[tokio::test]
+    async fn origin_pinned_fetch_reuses_single_unified_auth_fetch_across_tofu() {
+        let inner = Arc::new(ProtoWallet::new(
+            PrivateKey::from_bytes(&[1; 32]).expect("key"),
+        ));
+        let origin = "https://relay-tofu.example";
+        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores();
+        let transport = OriginPinnedFetch::new(
+            inner,
+            Some(origin.to_string()),
+            explicit_pins,
+            tofu_pins.clone(),
+        );
+
+        // Request #1 (before TOFU pin exists): allocates a single PinnedFetch + AuthFetch.
+        let req1_fetcher = transport.fetcher_for_origin(origin);
+        let req1_auth = req1_fetcher.get_or_init_fetch();
+        assert_eq!(transport.fetcher_count(), 1);
+
+        // Before TOFU pin is recorded, dynamic wallet permits signing for relay key(2).
+        let relay = key(2);
+        let impostor = key(3);
+        assert!(req1_fetcher
+            .wallet
+            .create_signature(signature_for(&relay), None)
+            .await
+            .is_ok());
+
+        // Simulate RelayHttp::fetch_raw recording the TOFU pin on Request #1 completion.
+        tofu_pins
+            .verify_or_insert(origin.to_string(), relay.to_der_hex())
+            .expect("record TOFU pin");
+
+        // Request #2 (after TOFU pin exists): MUST reuse the EXACT SAME PinnedFetch & AuthFetch!
+        let req2_fetcher = transport.fetcher_for_origin(origin);
+        let req2_auth = req2_fetcher.get_or_init_fetch();
+        assert_eq!(transport.fetcher_count(), 1);
+        assert!(
+            Arc::ptr_eq(&req1_fetcher, &req2_fetcher),
+            "Request #2 allocated a duplicate PinnedFetch"
+        );
+        assert!(
+            Arc::ptr_eq(&req1_auth, &req2_auth),
+            "Request #2 allocated a duplicate AuthFetch"
+        );
+
+        // Dynamic wallet on that SAME fetcher now refuses impostor pre-signature!
+        let refused = req2_fetcher
+            .wallet
+            .create_signature(signature_for(&impostor), None)
+            .await;
+        assert_reads_as_mismatch(&req2_fetcher.wallet, refused, &impostor);
+        // And still allows the TOFU-pinned relay key.
+        assert!(req2_fetcher
+            .wallet
+            .create_signature(signature_for(&relay), None)
+            .await
+            .is_ok());
+    }
+
+    /// F-03 / F-09: LRU eviction never evicts the primary origin when >64 distinct
+    /// peer origins are contacted.
+    #[test]
+    fn origin_pinned_fetch_lru_eviction_preserves_primary_origin() {
+        let inner = Arc::new(ProtoWallet::new(
+            PrivateKey::from_bytes(&[1; 32]).expect("key"),
+        ));
+        let primary = "https://primary.example";
+        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores();
+        let transport =
+            OriginPinnedFetch::new(inner, Some(primary.to_string()), explicit_pins, tofu_pins);
+
+        let primary_fetcher = transport.fetcher_for_origin(primary);
+        for i in 0..(MAX_ORIGIN_FETCHERS + 20) {
+            let _ = transport.fetcher_for_origin(&format!("https://peer-{i}.example"));
+        }
+        assert_eq!(transport.fetcher_count(), MAX_ORIGIN_FETCHERS);
+        let primary_after = transport.fetcher_for_origin(primary);
+        assert!(
+            Arc::ptr_eq(&primary_fetcher, &primary_after),
+            "primary origin fetcher was evicted by peer churn"
+        );
+    }
+
+    /// P0-1: `PinnedWallet::for_origin` MUST refuse `create_action`,
+    /// `reveal_counterparty_key_linkage`, and `reveal_specific_key_linkage`
+    /// even BEFORE a TOFU pin exists (Request #1), and `classify` MUST still
+    /// strip the internal marker and surface `RelayIdentityMismatch` even if
+    /// the TOFU pin is later removed.
+    #[tokio::test]
+    async fn dynamic_origin_refuses_payments_and_linkage_pre_tofu_and_strips_marker_on_eviction() {
+        let inner = Arc::new(ProtoWallet::new(
+            PrivateKey::from_bytes(&[1; 32]).expect("key"),
+        ));
+        let origin = "https://relay-pre-tofu.example";
+        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores();
+        let wallet =
+            PinnedWallet::for_origin(inner, origin.to_string(), explicit_pins, tofu_pins.clone());
+
+        // Pre-TOFU (no pin yet): payments and key linkage MUST still be refused.
+        let payment = wallet
+            .create_action(
+                CreateActionArgs {
+                    description: "402 retry".to_string(),
+                    input_beef: None,
+                    inputs: None,
+                    outputs: None,
+                    lock_time: None,
+                    version: None,
+                    labels: None,
+                    options: None,
+                    reference: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(payment, Err(WalletError::Internal(ref msg)) if msg.contains("never pays")),
+            "pre-TOFU DynamicOrigin must refuse create_action before reaching inner wallet: {payment:?}"
+        );
+
+        let counterparty_linkage = wallet
+            .reveal_counterparty_key_linkage(
+                RevealCounterpartyKeyLinkageArgs {
+                    counterparty: key(2),
+                    verifier: key(3),
+                    privileged_reason: None,
+                    privileged: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(counterparty_linkage, Err(WalletError::Internal(_))),
+            "pre-TOFU DynamicOrigin must refuse reveal_counterparty_key_linkage: {counterparty_linkage:?}"
+        );
+
+        let specific_linkage = wallet
+            .reveal_specific_key_linkage(
+                RevealSpecificKeyLinkageArgs {
+                    counterparty: Counterparty {
+                        counterparty_type: CounterpartyType::Other,
+                        public_key: Some(key(2)),
+                    },
+                    verifier: key(3),
+                    protocol_id: Protocol {
+                        security_level: 2,
+                        protocol: "auth message signature".to_string(),
+                    },
+                    key_id: "1".to_string(),
+                    privileged_reason: None,
+                    privileged: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(specific_linkage, Err(WalletError::Internal(_))),
+            "pre-TOFU DynamicOrigin must refuse reveal_specific_key_linkage: {specific_linkage:?}"
+        );
+
+        // Record a TOFU pin, trigger a mismatch refusal, then remove the pin
+        // before calling `classify`. The internal random marker MUST NOT leak.
+        let relay = key(2);
+        let impostor = key(3);
+        tofu_pins
+            .verify_or_insert(origin.to_string(), relay.to_der_hex())
+            .expect("pin");
+        let refusal = wallet
+            .create_signature(signature_for(&impostor), None)
+            .await
+            .expect_err("impostor refused");
+        let raw_msg = refusal.to_string();
+        assert!(
+            raw_msg.contains(wallet.marker.as_ref()),
+            "refusal carries marker"
+        );
+        tofu_pins.remove(origin);
+        assert!(wallet.current_pin().is_none());
+
+        let classified = wallet.classify(MessageBoxError::Auth(raw_msg));
+        match classified {
+            MessageBoxError::RelayIdentityMismatch(err) => {
+                assert_eq!(err.expected, relay.to_der_hex());
+                assert_eq!(
+                    err.observed.as_deref(),
+                    Some(impostor.to_der_hex().as_str())
+                );
+                assert!(
+                    !err.to_string().contains(wallet.marker.as_ref()),
+                    "internal marker leaked: {err}"
+                );
+            }
+            other => panic!("expected RelayIdentityMismatch after pin removal, got {other:?}"),
+        }
     }
 }

@@ -30,7 +30,7 @@ bsv-messagebox-client = { git = "https://github.com/b1narydt/rust-messagebox-cli
 
 ### Requirements
 
-- Rust 1.87+
+- Rust 1.88+
 - A [`WalletInterface`](https://github.com/bsv-blockchain/bsv-rust-sdk) implementation (e.g., `ProtoWallet` for testing)
 - Tokio async runtime
 
@@ -41,14 +41,15 @@ bsv-messagebox-client = { git = "https://github.com/b1narydt/rust-messagebox-cli
 ```rust
 use bsv_messagebox_client::MessageBoxClient;
 
-let client = MessageBoxClient::new(
+// Prefer `try_new` when the host URL comes from config or untrusted input.
+let client = MessageBoxClient::try_new(
     "https://messagebox.babbage.systems".to_string(),
     wallet,
     None,           // originator
     Network::Mainnet,
-);
+)?;
 
-// Initialize (discovers/creates overlay advertisement)
+// Initialize (validates host policy and caches identity key without auto-anointing)
 client.init(None).await?;
 
 // Send an encrypted message
@@ -172,9 +173,10 @@ let comms: Arc<dyn CommsLayer + Send + Sync> = Arc::new(adapter);
 What the client does against the Atlas relay.
 
 **Errors.** A request the relay refuses returns
-`MessageBoxError::Relay { status, code, description }` with the relay's code
-(`ERR_DELIVERY_BLOCKED`, `not_certified`, ...). A rate-limit refusal that
-outlasts the client's wait returns `RateLimited { retry_after, tier }`.
+`MessageBoxError::Relay(RelayError)` (`status`, `code`, `description`) with the
+relay's code (`ERR_DELIVERY_BLOCKED`, `not_certified`, ...). A rate-limit
+refusal that outlasts the client's wait returns
+`MessageBoxError::RateLimited(RateLimitedError)` (`retry_after`, `tier`).
 `Http(status, url)` is left for answers whose body names no code. A list or
 acknowledgement sent to several hosts fails only when every host fails, with
 the client's own host's error.
@@ -252,7 +254,25 @@ own host and to the relay there that proves `key`:
 - In either handshake the client proves certificates only to a server that
   proved `key`, never pays a `402` answer, and reveals no key linkage.
 
-Without a pin the client trusts whichever relay answers the host.
+Without a global pin, the client enforces explicit per-origin pins configured
+via `with_server_identity_key_for_host(host, key)` and automatic
+Trust-On-First-Use (TOFU) pinning per origin across both HTTP and WebSocket
+channels, rejecting silent mid-session key substitution with
+`RelayIdentityMismatch`.
+
+**Security & lifecycle.** See [SECURITY.md](SECURITY.md) for the full threat
+model and disclosure policy. Key guarantees:
+- Incoming PeerPay tokens and payment-request fulfillments verify exact BRC-29
+  P2PKH locking scripts, derivation fields, output bounds, and on-chain amounts
+  before internalization or refund.
+- Outbound message bodies are bounded (`MAX_MESSAGE_BODY_BYTES`), pagination
+  loops enforce strict offset progression and page/message caps, and WebSocket
+  dispatch uses bounded control/room channels with panic isolation for
+  subscriber callbacks.
+- Background tasks (reconnect supervisor, deduplicated per-`(host, room)` poll
+  backstops, WebSocket dispatcher, and live payment-request listeners) are
+  cleanly aborted on `disconnect_web_socket()` and when `MessageBoxClient` is
+  dropped.
 
 **Certificates.** A relay with its identity gate armed asks for a certificate
 during the handshake.
@@ -279,15 +299,19 @@ host: no overlay lookup and no multi-host fan-out.
 
 ### MessageBoxClient
 
-#### Constructor
+#### Constructor & Builders
 
 | Method | Description |
 |--------|-------------|
-| `new(host, wallet, originator, network)` | Create a new client |
+| `try_new(host, wallet, originator, network)` | Fallible constructor validating and normalizing `host` |
+| `new(host, wallet, originator, network)` | Create a new client (normalizes valid host URLs) |
 | `new_mainnet(host, wallet, originator)` | Convenience constructor for mainnet |
-| `with_expected_relay_key(key)` | Pin the relay identity key ([Relay behaviour](#relay-behaviour)) |
-| `expected_relay_key()` | The pin, if set (lowercase hex) |
+| `with_expected_relay_key(key)` | Pin client strictly to one host and relay identity key ([Relay behaviour](#relay-behaviour)) |
+| `with_server_identity_key_for_host(host, key)` | Pin an expected BRC-103 server identity key for a specific origin |
+| `expected_relay_key()` | The global pin, if set (lowercase hex) |
 | `with_certificate_provider(provider)` | Answer the relay's certificate request on WebSocket connects |
+| `with_socket_options(options)` | Forward validated Socket.IO options to `AuthSocketClient` |
+| `with_on_live_status(callback)` | Observe WebSocket connection lifecycle transitions |
 | `with_rate_limit_wait(duration)` | Longest a send or list waits on the rate limit (default 60 s) |
 | `with_poll_interval(duration)` | Poll backstop interval while the WebSocket is connected (default 15 s, at least 1 s) |
 
@@ -356,9 +380,9 @@ host: no overlay lookup and no multi-host fan-out.
 
 | Method | Description |
 |--------|-------------|
-| `init(target_host)` | Auto-initialize (query/create overlay advertisement) |
+| `init(target_host)` | Validate host policy and cache identity key (does not auto-anoint) |
 | `get_identity_key()` | Get authenticated identity public key |
-| `resolve_host_for_recipient(recipient)` | Resolve host via overlay |
+| `resolve_host_for_recipient(recipient)` | Resolve host via overlay (with bounded TTL + singleflight cache) |
 | `query_advertisements(identity_key, host)` | Query overlay advertisements |
 | `anoint_host(host)` | Broadcast host advertisement |
 | `revoke_host_advertisement(token)` | Remove host advertisement |
@@ -389,18 +413,21 @@ src/
   lib.rs               # Module exports and public re-exports
   client.rs            # MessageBoxClient struct, WebSocket integration, poll backstop
   delivery.rs          # DeliveryMode (live or persisted)
-  transport.rs         # Every relay HTTP request: error mapping, identity pin, rate-limit hold
+  transport.rs         # Every relay HTTP request: error mapping, origin/TOFU pin, rate-limit hold
+  pinned_wallet.rs     # Pre-signature BRC-103 counterparty fence for HTTP & WebSocket
+  host.rs              # Host URL normalization, endpoint builder, and overlay SSRF guard
   adapter.rs           # RemittanceAdapter (CommsLayer trait impl)
   http_ops.rs          # HTTP messaging operations, multi-host logic
-  peer_pay.rs          # PeerPay payment operations
+  peer_pay.rs          # PeerPay payment operations and BRC-29 script verification
   payment_requests.rs  # Payment requests
   permissions.rs       # Permission management and notification wrappers
   encryption.rs        # BRC-78 encryption/decryption, HMAC message IDs
-  websocket.rs         # Socket.IO WebSocket over authsocket (BRC-103), live-send acks
-  host_resolution.rs   # Overlay network host discovery (PushDrop)
-  types.rs             # Request/response types with serde serialization
-  error.rs             # Unified error type
+  websocket.rs         # Socket.IO WebSocket over authsocket (BRC-103), bounded dispatcher
+  host_resolution.rs   # Overlay network host discovery (PushDrop) with TTL + singleflight cache
+  types.rs             # Request/response types with serde serialization and redacted Debug
+  error.rs             # Unified compact error type
 tests/
+  conformance_http.rs  # 21 HTTP wire-format conformance vectors
   integration.rs       # CommsLayer adapter integration tests
   parity.rs            # TypeScript parity verification tests
   live_server.rs       # Live server tests against messagebox.babbage.systems
@@ -420,13 +447,14 @@ This crate targets full behavioral parity with `@bsv/message-box-client` v2.0.x.
 ## Testing
 
 ```bash
-# Run all offline tests (179 tests: 161 unit + 12 integration + 6 parity)
+# Run all offline tests (250 tests: 230 unit + 2 conformance + 12 integration + 6 parity)
 cargo test
 
 # Run specific test suites
-cargo test --lib               # Unit tests (161)
-cargo test --test integration  # Integration tests (12)
-cargo test --test parity       # Parity verification tests (6)
+cargo test --lib                      # Unit tests (230)
+cargo test --test conformance_http    # HTTP conformance vectors (2)
+cargo test --test integration         # Integration tests (12)
+cargo test --test parity              # Parity verification tests (6)
 
 # Run live server tests against messagebox.babbage.systems (38 tests)
 # Use --test-threads=1 to avoid server rate limiting under parallel load

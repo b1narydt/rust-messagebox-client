@@ -1,25 +1,28 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use bsv::primitives::public_key::PublicKey;
 use bsv::remittance::types::PeerMessage;
-use bsv::wallet::interfaces::{
-    BasketInsertion, InternalizeActionArgs, InternalizeOutput, Payment, WalletInterface,
-};
-use bsv::wallet::types::BooleanDefaultTrue;
+use bsv::wallet::interfaces::{CreateActionOutput, InternalizeActionArgs, WalletInterface};
 use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::client::check_status_error;
 use crate::client::MessageBoxClient;
 use crate::encryption;
 use crate::error::MessageBoxError;
-use crate::transport::RelayHttp;
+use crate::peer_pay::{
+    parse_and_validate_internalize_payment, parse_beef_transaction, MAX_PAYMENT_TX_BYTES,
+};
+use crate::permissions::validate_message_fee;
+use crate::transport::{is_valid_compressed_pubkey_hex, RelayHttp};
 use crate::types::{
-    AcknowledgeMessageParams, FailedRecipient, ListMessagePaymentOutcome, ListMessagesParams,
-    ListMessagesResponse, MessagePayment, MessagePaymentOutput, PaymentAwarePeerMessage,
-    PaymentAwareServerPeerMessage, SendListParams, SendListResult, SendMessageParams,
-    SendMessageRequest, SendMessageResponse, SentRecipient, ServerPeerMessage,
+    AcknowledgeMessageParams, FailedRecipient, ListMessagePaymentOutcome, ListMessagesOptions,
+    ListMessagesParams, ListMessagesResponse, Payment as WirePayment, PaymentAwarePeerMessage,
+    PaymentAwareServerPeerMessage, PaymentOutput, PaymentRemittanceInfo, SendBatchBody,
+    SendBatchMessageParams, SendBatchMessageRequest, SendListParams, SendListResult,
+    SendMessageOptions, SendMessageParams, SendMessageRequest, SendMessageResponse, SentRecipient,
+    ServerPeerMessage, DEFAULT_LIST_MAX_PAGES,
 };
 
 /// Deduplicate messages from multiple hosts by `message_id`, preserving order.
@@ -43,7 +46,7 @@ pub(crate) fn dedup_messages(results: Vec<Vec<PeerMessage>>) -> Vec<PeerMessage>
 
 /// The answers of one call made to several hosts, in host order. When every
 /// host failed, the first host's error instead, so the caller sees the relay's
-/// own refusal (`RateLimited`, `Relay { code, .. }`) rather than a summary.
+/// own refusal (`RateLimited`, `Relay(...)`) rather than a summary.
 fn answers_or_first_error<T>(
     outcomes: Vec<Result<T, MessageBoxError>>,
 ) -> Result<Vec<T>, MessageBoxError> {
@@ -63,43 +66,9 @@ fn answers_or_first_error<T>(
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ServerPayment {
-    pub tx: Option<Vec<u8>>,
-    pub outputs: Option<Vec<ServerPaymentOutput>>,
-    pub description: Option<String>,
-}
-
-/// One output entry from the server's recipient-fee payment.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ServerPaymentOutput {
-    pub output_index: Option<u32>,
-    pub protocol: Option<String>,
-    pub payment_remittance: Option<ServerPaymentRemittance>,
-    pub insertion_remittance: Option<ServerInsertionRemittance>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ServerPaymentRemittance {
-    pub derivation_prefix: Option<String>,
-    pub derivation_suffix: Option<String>,
-    pub sender_identity_key: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ServerInsertionRemittance {
-    pub basket: Option<String>,
-    pub custom_instructions: Option<String>,
-    pub tags: Option<Vec<String>>,
-}
-
 struct SplitMessageBody {
     inner_body: String,
-    payment: Option<Result<ServerPayment, ()>>,
+    payment: Option<Result<InternalizeActionArgs, ()>>,
     raw_payment_envelope: Option<String>,
     oversized: bool,
 }
@@ -111,9 +80,8 @@ struct ProcessedMessageBody {
     raw_payment_envelope: Option<String>,
 }
 
-const MAX_PAYMENT_TX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PAYMENT_OUTPUTS: usize = 101;
-const MAX_PAYMENT_DESCRIPTION_BYTES: usize = 50;
+/// Maximum outbound message body size in bytes (aligned with server 4 MiB JSON limit).
+pub(crate) const MAX_MESSAGE_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum authenticated `/listMessages` response body accepted for one host.
 ///
 /// 32 MiB matches the message-box server's largest bounded list-response profile
@@ -127,14 +95,8 @@ const MAX_LIST_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// HTTP JSON request ceiling. Apply it before nested JSON parsing so a hostile
 /// stored body cannot trigger an unbounded parse tree or a second retained copy.
 /// Oversized bodies are represented by a bounded marker.
-const MAX_LIST_MESSAGE_BODY_BYTES: usize = 4 * 1024 * 1024;
-const OVERSIZED_MESSAGE_BODY: &str = "[Message body exceeds the 4 MiB processing limit]";
-/// Send-side derivation nonces are 32 bytes, whose padded base64 form is 44 bytes.
-const MAX_DERIVATION_BYTES: usize = 32;
-const MAX_DERIVATION_BASE64_BYTES: usize = 44;
-const MAX_BASKET_FIELD_BYTES: usize = 300;
-const MAX_CUSTOM_INSTRUCTIONS_BYTES: usize = 1000;
-const MAX_BASKET_TAGS: usize = 10_000;
+pub(crate) const MAX_LIST_MESSAGE_BODY_BYTES: usize = MAX_MESSAGE_BODY_BYTES;
+pub(crate) const OVERSIZED_MESSAGE_BODY: &str = "[Message body exceeds the 4 MiB processing limit]";
 
 #[derive(serde::Deserialize)]
 struct ListStatusProjection<'a> {
@@ -281,6 +243,16 @@ fn into_legacy_server_message(receipt: PaymentAwareServerPeerMessage) -> ServerP
     message
 }
 
+fn build_internalize_args_from_value(
+    payment_value: &serde_json::Value,
+) -> Result<InternalizeActionArgs, ()> {
+    match parse_and_validate_internalize_payment(payment_value, false, false, "server-delivery-fee")
+    {
+        Ok(Some(args)) => Ok(args),
+        Ok(None) | Err(_) => Err(()),
+    }
+}
+
 fn split_message_body(raw_body: &str) -> SplitMessageBody {
     if raw_body.len() > MAX_LIST_MESSAGE_BODY_BYTES {
         return SplitMessageBody {
@@ -291,7 +263,7 @@ fn split_message_body(raw_body: &str) -> SplitMessageBody {
         };
     }
 
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw_body) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_body) else {
         return SplitMessageBody {
             inner_body: raw_body.to_string(),
             payment: None,
@@ -299,7 +271,7 @@ fn split_message_body(raw_body: &str) -> SplitMessageBody {
             oversized: false,
         };
     };
-    let Some(object) = value.as_object_mut() else {
+    let Some(object) = value.as_object() else {
         return SplitMessageBody {
             inner_body: raw_body.to_string(),
             payment: None,
@@ -313,7 +285,7 @@ fn split_message_body(raw_body: &str) -> SplitMessageBody {
         Some(message) => message.to_string(),
         None => raw_body.to_string(),
     };
-    let Some(payment_value) = object.remove("payment").filter(|value| !value.is_null()) else {
+    let Some(payment_value) = object.get("payment").filter(|value| !value.is_null()) else {
         return SplitMessageBody {
             inner_body,
             payment: None,
@@ -324,141 +296,105 @@ fn split_message_body(raw_body: &str) -> SplitMessageBody {
 
     SplitMessageBody {
         inner_body,
-        payment: Some(serde_json::from_value(payment_value).map_err(|_| ())),
+        payment: Some(build_internalize_args_from_value(payment_value)),
         raw_payment_envelope: Some(raw_body.to_string()),
         oversized: false,
     }
 }
 
-fn valid_payment_description(description: Option<String>) -> Result<String, ()> {
-    let description = description.unwrap_or_else(|| "MessageBox recipient payment".to_string());
-    let has_control = description
-        .chars()
-        .any(|character| matches!(character, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'));
-    if description.is_empty()
-        || description.trim() != description
-        || description.len() > MAX_PAYMENT_DESCRIPTION_BYTES
-        || has_control
-    {
-        return Err(());
+/// Verify that a wallet-created payment transaction (`create_action` BEEF/AtomicBEEF
+/// bytes) preserves every requested payment output's satoshi amount and locking
+/// script at its exact remittance index.
+///
+/// Mirrors TypeScript `createBoundPaymentAction` (`MessageBoxClient.ts:4848-4882`).
+pub(crate) fn verify_bound_payment_tx(
+    tx_bytes: &[u8],
+    expected_outputs: &[CreateActionOutput],
+) -> Result<(), MessageBoxError> {
+    if tx_bytes.is_empty() || tx_bytes.len() > MAX_PAYMENT_TX_BYTES {
+        return Err(MessageBoxError::Wallet(
+            "Payment transaction must be non-empty and within the 32 MiB limit.".to_string(),
+        ));
     }
-    Ok(description)
-}
-
-fn normalized_basket_field(value: String) -> Result<String, ()> {
-    let normalized = value.trim().to_lowercase();
-    if normalized.is_empty() || normalized.len() > MAX_BASKET_FIELD_BYTES {
-        return Err(());
+    let tx = parse_beef_transaction(tx_bytes).map_err(|e| {
+        MessageBoxError::Wallet(format!("Payment transaction must be valid BEEF: {e}"))
+    })?;
+    if tx.outputs.len() < expected_outputs.len() {
+        return Err(MessageBoxError::Wallet(
+            "Payment transaction omitted a requested output.".to_string(),
+        ));
     }
-    Ok(normalized)
-}
-
-fn build_internalize_args(payment: ServerPayment) -> Result<InternalizeActionArgs, ()> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
-    let tx = payment.tx.ok_or(())?;
-    if tx.is_empty() || tx.len() > MAX_PAYMENT_TX_BYTES {
-        return Err(());
-    }
-    let outputs = payment.outputs.ok_or(())?;
-    if outputs.is_empty() || outputs.len() > MAX_PAYMENT_OUTPUTS {
-        return Err(());
-    }
-    let description = valid_payment_description(payment.description)?;
-
-    // Validate and construct the complete set first. No wallet call is made if
-    // any member of a mixed set is malformed or uses an unknown protocol.
-    let mut internalize_outputs = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        let output_index = output.output_index.ok_or(())?;
-        match output.protocol.as_deref() {
-            Some("wallet payment") => {
-                if output.insertion_remittance.is_some() {
-                    return Err(());
-                }
-                let remittance = output.payment_remittance.ok_or(())?;
-                let prefix = remittance.derivation_prefix.ok_or(())?;
-                let suffix = remittance.derivation_suffix.ok_or(())?;
-                let prefix = prefix.trim();
-                let suffix = suffix.trim();
-                if prefix.is_empty()
-                    || suffix.is_empty()
-                    || prefix.len() > MAX_DERIVATION_BASE64_BYTES
-                    || suffix.len() > MAX_DERIVATION_BASE64_BYTES
-                {
-                    return Err(());
-                }
-                let derivation_prefix = STANDARD.decode(prefix).map_err(|_| ())?;
-                let derivation_suffix = STANDARD.decode(suffix).map_err(|_| ())?;
-                if derivation_prefix.is_empty()
-                    || derivation_suffix.is_empty()
-                    || derivation_prefix.len() > MAX_DERIVATION_BYTES
-                    || derivation_suffix.len() > MAX_DERIVATION_BYTES
-                {
-                    return Err(());
-                }
-                let sender_identity_key = remittance.sender_identity_key.ok_or(())?;
-                if sender_identity_key.len() != 66
-                    || (!sender_identity_key.starts_with("02")
-                        && !sender_identity_key.starts_with("03"))
-                    || !sender_identity_key
-                        .as_bytes()
-                        .iter()
-                        .all(u8::is_ascii_hexdigit)
-                {
-                    return Err(());
-                }
-                let sender_identity_key =
-                    PublicKey::from_string(&sender_identity_key).map_err(|_| ())?;
-                internalize_outputs.push(InternalizeOutput::WalletPayment {
-                    output_index,
-                    payment: Payment {
-                        derivation_prefix,
-                        derivation_suffix,
-                        sender_identity_key,
-                    },
-                });
-            }
-            Some("basket insertion") => {
-                if output.payment_remittance.is_some() {
-                    return Err(());
-                }
-                let insertion = output.insertion_remittance.ok_or(())?;
-                let basket = normalized_basket_field(insertion.basket.ok_or(())?)?;
-                if insertion
-                    .custom_instructions
-                    .as_ref()
-                    .is_some_and(|value| value.len() > MAX_CUSTOM_INSTRUCTIONS_BYTES)
-                {
-                    return Err(());
-                }
-                let tags = insertion.tags.unwrap_or_default();
-                if tags.len() > MAX_BASKET_TAGS {
-                    return Err(());
-                }
-                let tags = tags
-                    .into_iter()
-                    .map(normalized_basket_field)
-                    .collect::<Result<Vec<_>, _>>()?;
-                internalize_outputs.push(InternalizeOutput::BasketInsertion {
-                    output_index,
-                    insertion: BasketInsertion {
-                        basket,
-                        custom_instructions: insertion.custom_instructions,
-                        tags,
-                    },
-                });
-            }
-            Some(_) | None => return Err(()),
+    for (index, expected) in expected_outputs.iter().enumerate() {
+        let actual = &tx.outputs[index];
+        let actual_sats = actual.satoshis.unwrap_or(0);
+        let expected_script = expected.locking_script.as_deref().unwrap_or(&[]);
+        let actual_script = actual.locking_script.to_binary();
+        if actual_sats != expected.satoshis || actual_script != expected_script {
+            return Err(MessageBoxError::Wallet(format!(
+                "Payment transaction reordered or modified requested output at index {index}."
+            )));
         }
     }
+    Ok(())
+}
 
-    Ok(InternalizeActionArgs {
-        tx,
-        description,
-        labels: Some(vec!["server-delivery-fee".to_string()]),
-        seek_permission: BooleanDefaultTrue(Some(false)),
-        outputs: internalize_outputs,
+const MAX_BATCH_RECIPIENTS: usize = 100;
+
+type ValidatedListOptions = (u64, Option<u64>, Option<u64>, usize);
+
+fn validate_list_options(
+    options: &ListMessagesOptions,
+) -> Result<ValidatedListOptions, MessageBoxError> {
+    if let (Some(offset), Some(skip)) = (options.offset, options.skip) {
+        if offset != skip {
+            return Err(MessageBoxError::Validation(
+                "offset and skip must match when both are provided".to_string(),
+            ));
+        }
+    }
+    if options.limit == Some(0) {
+        return Err(MessageBoxError::Validation(
+            "limit must be a positive integer".to_string(),
+        ));
+    }
+    if options.page_size == Some(0) {
+        return Err(MessageBoxError::Validation(
+            "pageSize must be a positive integer".to_string(),
+        ));
+    }
+    if options.max_pages == Some(0) {
+        return Err(MessageBoxError::Validation(
+            "maxPages must be a positive integer".to_string(),
+        ));
+    }
+    let starting_offset = options.offset.or(options.skip).unwrap_or(0);
+    let max_pages = options.max_pages.unwrap_or(DEFAULT_LIST_MAX_PAGES);
+    Ok((starting_offset, options.limit, options.page_size, max_pages))
+}
+
+fn next_message_page_offset(
+    resp: &ListMessagesResponse,
+    page_count: usize,
+    current_offset: u64,
+    requested_page_size: Option<u64>,
+) -> Result<u64, MessageBoxError> {
+    if let Some(next) = resp.next_offset {
+        if next <= current_offset {
+            return Err(MessageBoxError::Validation(format!(
+                "relay returned non-advancing nextOffset ({next} <= {current_offset})"
+            )));
+        }
+        return Ok(next);
+    }
+    let step = if page_count > 0 {
+        page_count as u64
+    } else if let Some(server_limit) = resp.limit.filter(|&l| l > 0) {
+        server_limit
+    } else {
+        requested_page_size.unwrap_or(1_000)
+    };
+    current_offset.checked_add(step).ok_or_else(|| {
+        MessageBoxError::Validation("message pagination offset overflow".to_string())
     })
 }
 
@@ -466,14 +402,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// Send a message to a recipient's inbox.
     ///
     /// CRITICAL TS PARITY: resolves the recipient's MessageBox host via overlay
-    /// (`resolveHostForRecipient`) before sending — matching TS line 952:
+    /// (`resolveHostForRecipient`) before sending — matching TS:
     /// `const finalHost = overrideHost ?? await this.resolveHostForRecipient(message.recipient)`
     ///
     /// When `override_host` is Some, it is used directly without overlay resolution.
-    ///
-    /// 1. Asserts the client is initialized.
-    /// 2. Resolves recipient's host via overlay (falls back to self.host if unreachable).
-    /// 3. Delegates to `send_message_to_host` with the resolved host.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
         &self,
@@ -485,20 +417,41 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         message_id: Option<&str>,
         override_host: Option<&str>,
     ) -> Result<String, MessageBoxError> {
+        let options = SendMessageOptions {
+            skip_encryption,
+            check_permissions,
+            message_id: message_id.map(str::to_string),
+            maximum_payment: None,
+        };
+        self.send_message_with_options(recipient, message_box, body, &options, override_host)
+            .await
+    }
+
+    /// Send a message to a recipient's inbox with extended options such as `maximum_payment`.
+    pub async fn send_message_with_options(
+        &self,
+        recipient: &str,
+        message_box: &str,
+        body: &str,
+        options: &SendMessageOptions,
+        override_host: Option<&str>,
+    ) -> Result<String, MessageBoxError> {
         self.assert_initialized(override_host).await?;
         let host = match override_host {
             Some(h) => h.to_string(),
             None => self.resolve_host_for_recipient(recipient).await?,
         };
-        self.send_message_to_host(
+        self.send_message_to_host_with_max_payment_until(
             &host,
             recipient,
             message_box,
             body,
-            skip_encryption,
-            check_permissions,
-            message_id,
+            options.skip_encryption,
+            options.check_permissions,
+            options.message_id.as_deref(),
             None,
+            options.maximum_payment,
+            self.rate_limit_deadline(),
         )
         .await
     }
@@ -507,14 +460,6 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     ///
     /// Lower-level helper used by `send_message` (after host resolution) and by
     /// `RemittanceAdapter` when `host_override` is provided.
-    ///
-    /// Parameters:
-    /// - `skip_encryption`: when true, sends body as-is without BRC-78 encryption.
-    /// - `check_permissions`: when true, fetches a fee quote and creates a payment if needed.
-    /// - `message_id`: when Some, uses caller-supplied ID instead of HMAC-derived ID.
-    /// - `payment`: pre-created payment (used by batch sends to avoid re-creating the tx).
-    ///
-    /// Returns the HMAC-derived message ID (or server ID if present).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_message_to_host(
         &self,
@@ -525,9 +470,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         skip_encryption: bool,
         check_permissions: bool,
         message_id: Option<&str>,
-        payment: Option<MessagePayment>,
+        payment: Option<WirePayment>,
     ) -> Result<String, MessageBoxError> {
-        self.send_message_to_host_until(
+        self.send_message_to_host_with_max_payment_until(
             host,
             recipient,
             message_box,
@@ -536,6 +481,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             check_permissions,
             message_id,
             payment,
+            None,
             self.rate_limit_deadline(),
         )
         .await
@@ -554,22 +500,97 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         skip_encryption: bool,
         check_permissions: bool,
         message_id: Option<&str>,
-        payment: Option<MessagePayment>,
+        payment: Option<WirePayment>,
+        rate_deadline: tokio::time::Instant,
+    ) -> Result<String, MessageBoxError> {
+        self.send_message_to_host_with_max_payment_until(
+            host,
+            recipient,
+            message_box,
+            body,
+            skip_encryption,
+            check_permissions,
+            message_id,
+            payment,
+            None,
+            rate_deadline,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_message_to_host_with_max_payment_until(
+        &self,
+        host: &str,
+        recipient: &str,
+        message_box: &str,
+        body: &str,
+        skip_encryption: bool,
+        check_permissions: bool,
+        message_id: Option<&str>,
+        payment: Option<WirePayment>,
+        maximum_payment: Option<u64>,
         rate_deadline: tokio::time::Instant,
     ) -> Result<String, MessageBoxError> {
         // A pinned client refuses another host before it encrypts, quotes or
         // pays anything for it.
         let host = self.relay_host(Some(host))?;
+        if body.len() > MAX_MESSAGE_BODY_BYTES {
+            return Err(MessageBoxError::Validation(format!(
+                "Message body exceeds the maximum allowed size of {MAX_MESSAGE_BODY_BYTES} bytes."
+            )));
+        }
+
+        // Check permissions, fee bounds, and maximum_payment BEFORE encrypting
+        // or generating HMAC IDs so blocked or over-budget sends fail fast
+        // without wasted cryptographic work.
+        let quote_for_payment = if check_permissions && payment.is_none() {
+            let quote = self
+                .get_message_box_quote(recipient, message_box, Some(host))
+                .await?;
+            if quote.recipient_fee < 0 {
+                return Err(MessageBoxError::Validation(
+                    "Recipient has blocked messages in this message box.".to_string(),
+                ));
+            }
+            validate_message_fee(quote.delivery_fee, false, "delivery fee")?;
+            validate_message_fee(quote.recipient_fee, false, "recipient fee")?;
+            let total_fee = (quote.delivery_fee as u64)
+                .checked_add(quote.recipient_fee as u64)
+                .ok_or_else(|| {
+                    MessageBoxError::Validation("Message Box payment overflow.".to_string())
+                })?;
+            if let Some(max) = maximum_payment {
+                if total_fee > max {
+                    return Err(MessageBoxError::Validation(format!(
+                        "The required Message Box payment ({total_fee} sats) exceeds maximumPayment ({max} sats)."
+                    )));
+                }
+            }
+            if quote.delivery_fee > 0 || quote.recipient_fee > 0 {
+                Some(quote)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Encrypt body (or use as-is when skipEncryption is true).
         let wire_body = if skip_encryption {
             body.to_string()
         } else {
             encryption::encrypt_body(self.wallet(), body, recipient, self.originator()).await?
         };
+        if wire_body.len() > MAX_MESSAGE_BODY_BYTES {
+            return Err(MessageBoxError::Validation(format!(
+                "Encrypted message body exceeds the maximum allowed size of {MAX_MESSAGE_BODY_BYTES} bytes."
+            )));
+        }
 
         // Resolve or generate message ID.
         // NOTE: generate_message_id internally calls serde_json::to_string(body) to replicate
-        // TS JSON.stringify(message.body) behavior for exact parity (line 917 in MessageBoxClient.ts)
+        // TS JSON.stringify(message.body) behavior for exact parity.
         let resolved_message_id = if let Some(id) = message_id {
             id.to_string()
         } else {
@@ -577,18 +598,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 .await?
         };
 
-        // When check_permissions is true and no payment was supplied, obtain a fee quote
-        // and create a message payment if any fees are required.
-        let payment = if check_permissions && payment.is_none() {
-            let quote = self
-                .get_message_box_quote(recipient, message_box, None)
-                .await?;
-            if quote.delivery_fee > 0 || quote.recipient_fee > 0 {
-                let p = self.create_message_payment(recipient, &quote, None).await?;
-                Some(p)
-            } else {
-                None
-            }
+        // Build the canonical payment only after quote, body validation, encryption,
+        // and message ID generation have all succeeded.
+        let payment = if let Some(quote) = quote_for_payment {
+            Some(self.create_message_payment(recipient, &quote, None).await?)
         } else {
             payment
         };
@@ -605,7 +618,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         };
 
         let body_bytes = serde_json::to_vec(&request)?;
-        let url = format!("{host}/sendMessage");
+        let url = crate::host::message_box_endpoint(host, "/sendMessage")?;
         // The relay has no duplicate refusal: it stores with INSERT IGNORE, so
         // a resend of an id whose row still exists is answered 200, and a
         // resend after the row was acked and deleted is stored again. A
@@ -617,39 +630,49 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // 2xx but possibly a logical `{"status":"error",...}` payload.
         check_status_error(&response.body)?;
 
-        // PARITY: TS returns server messageId when present, falls back to HMAC ID
+        // PARITY: TS returns server messageId (or results[0].messageId) when present,
+        // falling back to HMAC ID.
         if let Ok(resp) = serde_json::from_slice::<SendMessageResponse>(&response.body) {
             if let Some(server_id) = resp.message_id {
                 return Ok(server_id);
+            }
+            if let Some(first) = resp.results.as_deref().and_then(|r| r.first()) {
+                return Ok(first.message_id.clone());
             }
         }
         Ok(resolved_message_id)
     }
 
-    /// Create a message delivery payment for a single recipient.
+    /// Create a canonical BRC-100 message delivery payment for a single recipient.
     ///
-    /// Called by `send_message_to_host` when `check_permissions` is true and fees are required.
+    /// Called by `send_message_to_host_with_max_payment_until` when `check_permissions`
+    /// is true and fees are required.
     ///
-    /// TS PARITY (critical — must match exactly for cross-client interop):
+    /// TS PARITY (critical — must match `createMessagePayment` exactly):
+    /// - Wire format: `{ tx, outputs: [{ outputIndex, protocol: "wallet payment", paymentRemittance: { derivationPrefix, derivationSuffix, senderIdentityKey } }], description }`
     /// - Protocol: `[2, "3241645161d8"]` (same as PeerPay, NOT `[1, "messagebox"]`)
-    /// - Nonces: `Random(32)` + base64 encode (NOT wallet create_nonce)
+    /// - Nonces: `Random(32)` + base64 string (NOT raw ASCII byte arrays)
     /// - Delivery fee senderIdentityKey: current user's identity key (NOT the agent's key)
     /// - Recipient fee: derived via `ProtoWallet('anyone')`, senderIdentityKey = anyone wallet's key
+    /// - Verifies that the wallet's returned BEEF tx preserves every requested output's
+    ///   satoshis and locking script at its exact remittance index.
     async fn create_message_payment(
         &self,
         recipient: &str,
         quote: &crate::types::MessageBoxQuote,
         description: Option<&str>,
-    ) -> Result<MessagePayment, MessageBoxError> {
+    ) -> Result<WirePayment, MessageBoxError> {
         use base64::Engine;
         use bsv::primitives::public_key::PublicKey;
-        use bsv::primitives::utils::from_hex;
         use bsv::script::templates::{ScriptTemplateLock, P2PKH};
         use bsv::wallet::interfaces::{
             CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
         };
         use bsv::wallet::proto_wallet::ProtoWallet;
         use bsv::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol};
+
+        validate_message_fee(quote.delivery_fee, false, "delivery fee")?;
+        validate_message_fee(quote.recipient_fee, false, "recipient fee")?;
 
         let desc = description.unwrap_or("MessageBox delivery fee");
         let sender_identity_key = self.get_identity_key().await?;
@@ -660,7 +683,12 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         // --- Delivery fee output (if > 0) ---
         if quote.delivery_fee > 0 {
-            // TS: Random(32) + Utils.toBase64() for nonces
+            if !is_valid_compressed_pubkey_hex(&quote.delivery_agent_identity_key) {
+                return Err(MessageBoxError::Validation(
+                    "Delivery-agent identity key must be a valid 33-byte compressed public key."
+                        .to_string(),
+                ));
+            }
             let prefix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
             let suffix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
             let prefix = base64::engine::general_purpose::STANDARD.encode(&prefix_bytes);
@@ -669,7 +697,6 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             let agent_pk = PublicKey::from_string(&quote.delivery_agent_identity_key)
                 .map_err(|e| MessageBoxError::Wallet(format!("agent key: {e}")))?;
 
-            // TS: protocolID [2, '3241645161d8'], counterparty = deliveryAgentIdentityKey
             let delivery_key = self
                 .wallet()
                 .get_public_key(
@@ -700,24 +727,33 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             let lock = P2PKH::from_public_key_hash(hash)
                 .lock()
                 .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock: {e}")))?;
-            let lock_bytes = from_hex(&lock.to_hex())
-                .map_err(|e| MessageBoxError::Wallet(format!("hex decode: {e}")))?;
+            let lock_bytes = lock.to_binary();
 
             outputs.push(CreateActionOutput {
                 locking_script: Some(lock_bytes),
                 satoshis: quote.delivery_fee as u64,
                 output_description: "MessageBox server delivery fee".to_string(),
                 basket: None,
-                custom_instructions: None,
+                custom_instructions: Some(
+                    serde_json::json!({
+                        "derivationPrefix": prefix,
+                        "derivationSuffix": suffix,
+                        "recipientIdentityKey": quote.delivery_agent_identity_key,
+                    })
+                    .to_string(),
+                ),
                 tags: None,
             });
 
-            // TS: senderIdentityKey = current user's identity key (NOT agent key)
-            payment_outputs.push(MessagePaymentOutput {
+            payment_outputs.push(PaymentOutput {
                 output_index,
-                derivation_prefix: prefix.as_bytes().to_vec(),
-                derivation_suffix: suffix.as_bytes().to_vec(),
-                sender_identity_key: sender_identity_key.clone(),
+                protocol: "wallet payment".to_string(),
+                payment_remittance: Some(PaymentRemittanceInfo {
+                    derivation_prefix: prefix,
+                    derivation_suffix: suffix,
+                    sender_identity_key: sender_identity_key.clone(),
+                }),
+                insertion_remittance: None,
             });
             output_index += 1;
         }
@@ -729,15 +765,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             let prefix = base64::engine::general_purpose::STANDARD.encode(&prefix_bytes);
             let suffix = base64::engine::general_purpose::STANDARD.encode(&suffix_bytes);
 
-            // TS: uses ProtoWallet('anyone') for the recipient fee key derivation.
-            // In Rust SDK, CounterpartyType::Anyone is the equivalent — it uses PrivateKey(1)
-            // as the "anyone" wallet's root key, matching the TS SDK's CachedKeyDeriver('anyone').
             let anyone_wallet = ProtoWallet::anyone();
 
             let recipient_pk = PublicKey::from_string(recipient)
                 .map_err(|e| MessageBoxError::Wallet(format!("recipient key: {e}")))?;
 
-            // TS: protocolID [2, '3241645161d8'], counterparty = recipient, via anyoneWallet
             let recv_key = anyone_wallet
                 .get_public_key(
                     GetPublicKeyArgs {
@@ -767,19 +799,24 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             let lock_recv = P2PKH::from_public_key_hash(hash2)
                 .lock()
                 .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock: {e}")))?;
-            let lock_recv_bytes = from_hex(&lock_recv.to_hex())
-                .map_err(|e| MessageBoxError::Wallet(format!("hex decode: {e}")))?;
+            let lock_recv_bytes = lock_recv.to_binary();
 
             outputs.push(CreateActionOutput {
                 locking_script: Some(lock_recv_bytes),
                 satoshis: quote.recipient_fee as u64,
                 output_description: "Recipient message fee".to_string(),
                 basket: None,
-                custom_instructions: None,
+                custom_instructions: Some(
+                    serde_json::json!({
+                        "derivationPrefix": prefix,
+                        "derivationSuffix": suffix,
+                        "recipientIdentityKey": recipient,
+                    })
+                    .to_string(),
+                ),
                 tags: None,
             });
 
-            // TS: senderIdentityKey = anyoneWallet's identity key (PrivateKey(1).toPublicKey())
             let anyone_id = anyone_wallet
                 .get_public_key(
                     GetPublicKeyArgs {
@@ -797,11 +834,15 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 .await
                 .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
 
-            payment_outputs.push(MessagePaymentOutput {
+            payment_outputs.push(PaymentOutput {
                 output_index,
-                derivation_prefix: prefix.as_bytes().to_vec(),
-                derivation_suffix: suffix.as_bytes().to_vec(),
-                sender_identity_key: anyone_id.public_key.to_der_hex(),
+                protocol: "wallet payment".to_string(),
+                payment_remittance: Some(PaymentRemittanceInfo {
+                    derivation_prefix: prefix,
+                    derivation_suffix: suffix,
+                    sender_identity_key: anyone_id.public_key.to_der_hex(),
+                }),
+                insertion_remittance: None,
             });
         }
 
@@ -812,12 +853,13 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     description: desc.to_string(),
                     input_beef: None,
                     inputs: None,
-                    outputs: Some(outputs),
+                    outputs: Some(outputs.clone()),
                     lock_time: None,
                     version: None,
                     labels: Some(vec!["messagebox".to_string()]),
                     options: Some(CreateActionOptions {
                         randomize_outputs: BooleanDefaultTrue(Some(false)),
+                        accept_delayed_broadcast: BooleanDefaultTrue(Some(false)),
                         ..Default::default()
                     }),
                     reference: None,
@@ -831,146 +873,317 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .tx
             .ok_or_else(|| MessageBoxError::Wallet("create_action returned no tx".to_string()))?;
 
-        Ok(MessagePayment {
+        verify_bound_payment_tx(&tx, &outputs)?;
+
+        Ok(WirePayment {
             tx,
             outputs: payment_outputs,
+            description: desc.to_string(),
+            labels: None,
+            seek_permission: None,
         })
     }
 
-    /// Send a message to a list of recipients in a single batch operation.
+    /// Send a message to a list of recipients in a single batch HTTP operation per host.
     ///
-    /// Matches the TS `sendMesagetoRecepients` behavior (note the TS typo — Rust uses corrected name):
-    /// 1. Gets multi-recipient quote; blocked recipients are separated out.
-    /// 2. Creates a single batch payment transaction covering all payable recipients.
-    /// 3. Loops individual `send_message_to_host` calls sharing the batch payment.
+    /// Matches TS `sendMessageToRecipients` (`MessageBoxClient.ts:2658-2815`):
+    /// 1. Validates 1..=100 unique recipients and requires `skip_encryption: Some(true)`
+    ///    (the batch route sends a single shared body and cannot perform per-recipient encryption).
+    /// 2. Gets multi-recipient quote; separates blocked recipients.
+    /// 3. Builds ONE canonical batch payment per host with ONE aggregated server delivery-fee
+    ///    output at `outputIndex: 0` (when `total_delivery_fee > 0`) plus per-recipient outputs.
+    /// 4. Sends ONE `POST /sendMessage` per host with `{ message: { recipients, messageBox, messageId: [...], body }, payment }`.
     pub async fn send_message_to_recipients(
         &self,
         params: &SendListParams,
         override_host: Option<&str>,
     ) -> Result<SendListResult, MessageBoxError> {
+        self.send_message_to_recipients_with_max_payment(params, None, override_host)
+            .await
+    }
+
+    /// Batch send to multiple recipients with an optional total `maximum_payment` cap in satoshis.
+    pub async fn send_message_to_recipients_with_max_payment(
+        &self,
+        params: &SendListParams,
+        maximum_payment: Option<u64>,
+        override_host: Option<&str>,
+    ) -> Result<SendListResult, MessageBoxError> {
         self.assert_initialized(override_host).await?;
 
-        let skip_enc = params.skip_encryption.unwrap_or(false);
+        if params.body.len() > MAX_MESSAGE_BODY_BYTES {
+            return Err(MessageBoxError::Validation(format!(
+                "Message body exceeds the maximum allowed size of {MAX_MESSAGE_BODY_BYTES} bytes."
+            )));
+        }
+
+        if params.recipients.is_empty() || params.recipients.len() > MAX_BATCH_RECIPIENTS {
+            return Err(MessageBoxError::Validation(format!(
+                "Batch send requires 1..={MAX_BATCH_RECIPIENTS} recipients."
+            )));
+        }
+        let mut unique_recipients = HashSet::with_capacity(params.recipients.len());
+        for recipient in &params.recipients {
+            let trimmed = recipient.trim();
+            if trimmed.is_empty() {
+                return Err(MessageBoxError::Validation(
+                    "Batch send recipients must be non-empty.".to_string(),
+                ));
+            }
+            if !unique_recipients.insert(trimmed.to_ascii_lowercase()) {
+                return Err(MessageBoxError::Validation(
+                    "Batch send recipients must be unique.".to_string(),
+                ));
+            }
+        }
+        if params.skip_encryption != Some(true) {
+            return Err(MessageBoxError::Validation(
+                "send_message_to_recipients requires skip_encryption: Some(true) because the batch route sends a single shared body.".to_string(),
+            ));
+        }
 
         let recipient_refs: Vec<&str> = params.recipients.iter().map(|s| s.as_str()).collect();
-        let multi_quote = self
-            .get_message_box_quote_multi(&recipient_refs, &params.message_box, override_host)
+        let (multi_quote, host_by_recipient) = self
+            .get_message_box_quote_multi_with_hosts(
+                &recipient_refs,
+                &params.message_box,
+                override_host,
+            )
             .await?;
 
-        // Separate blocked from sendable based on recipient_fee == -1 (blocked status).
         let blocked: Vec<String> = multi_quote.blocked_recipients.clone();
-        let sendable: Vec<&crate::types::RecipientQuote> = multi_quote
-            .quotes_by_recipient
-            .iter()
-            .filter(|rq| rq.status != "blocked")
-            .collect();
-
-        // Resolve host per-recipient (or use override).
-        let mut recipient_hosts: HashMap<String, String> = HashMap::new();
-        for rq in &sendable {
-            let host = if let Some(h) = override_host {
-                h.to_string()
-            } else {
-                self.resolve_host_for_recipient(&rq.recipient)
-                    .await
-                    .unwrap_or_else(|_| self.host().to_string())
-            };
-            recipient_hosts.insert(rq.recipient.clone(), host);
+        let blocked_set: HashSet<&str> = blocked.iter().map(String::as_str).collect();
+        let mut sendable: Vec<&crate::types::RecipientQuote> = Vec::new();
+        let mut failed: Vec<FailedRecipient> = Vec::new();
+        for rq in &multi_quote.quotes_by_recipient {
+            if (rq.status == "always_allow" || rq.status == "payment_required")
+                && !blocked_set.contains(rq.recipient.as_str())
+            {
+                sendable.push(rq);
+            } else if rq.status != "blocked" {
+                failed.push(FailedRecipient {
+                    recipient: rq.recipient.clone(),
+                    error: rq.status.clone(),
+                });
+            }
         }
 
-        // Create a single batch payment if any fees exist.
-        let needs_payment = sendable
-            .iter()
-            .any(|rq| rq.delivery_fee > 0 || rq.recipient_fee > 0);
+        if sendable.is_empty() {
+            let description = if failed.is_empty() && blocked.len() == params.recipients.len() {
+                format!("All {} recipients are blocked.", params.recipients.len())
+            } else {
+                format!(
+                    "Sent to 0 of {} recipients ({} blocked, {} failed).",
+                    params.recipients.len(),
+                    blocked.len(),
+                    failed.len()
+                )
+            };
+            return Ok(SendListResult {
+                status: "error".to_string(),
+                description,
+                sent: vec![],
+                blocked,
+                failed,
+                totals: multi_quote.totals,
+            });
+        }
 
-        let batch_payment = if needs_payment {
-            // Build the (recipient, host) tuples for batch payment creation.
-            let pairs_for_payment: Vec<(String, i64, i64, String)> = sendable
+        let mut total_required_payment: u64 = 0;
+        for rq in &sendable {
+            validate_message_fee(rq.delivery_fee, false, "delivery fee")?;
+            validate_message_fee(rq.recipient_fee, false, "recipient fee")?;
+            let sum = (rq.delivery_fee as u64)
+                .checked_add(rq.recipient_fee as u64)
+                .and_then(|s| total_required_payment.checked_add(s))
+                .ok_or_else(|| {
+                    MessageBoxError::Validation("Batch Message Box payment overflow.".to_string())
+                })?;
+            total_required_payment = sum;
+        }
+        if let Some(max) = maximum_payment {
+            if total_required_payment > max {
+                return Err(MessageBoxError::Validation(format!(
+                    "The required Message Box payment ({total_required_payment} sats) exceeds maximumPayment ({max} sats)."
+                )));
+            }
+        }
+
+        // Group allowed recipients by the EXACT host that was quoted for each
+        // recipient (preserving order, never re-resolving via overlay).
+        let mut host_order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<&crate::types::RecipientQuote>> = HashMap::new();
+        for rq in &sendable {
+            let resolved_host = if let Some(h) = override_host {
+                self.relay_host(Some(h))?.to_string()
+            } else if let Some(quoted_host) = host_by_recipient.get(&rq.recipient) {
+                self.relay_host(Some(quoted_host))?.to_string()
+            } else {
+                self.host().to_string()
+            };
+            if !grouped.contains_key(&resolved_host) {
+                host_order.push(resolved_host.clone());
+            }
+            grouped.entry(resolved_host).or_default().push(rq);
+        }
+
+        let mut sent: Vec<SentRecipient> = Vec::new();
+
+        for host in host_order {
+            let group = match grouped.remove(&host) {
+                Some(g) if !g.is_empty() => g,
+                _ => continue,
+            };
+
+            let first_delivery_fee = group[0].delivery_fee;
+            if group.iter().any(|rq| rq.delivery_fee != first_delivery_fee) {
+                return Err(MessageBoxError::Validation(
+                    "All recipients in a batch must have one consistent delivery fee.".to_string(),
+                ));
+            }
+
+            // Never substitute another host's delivery-agent identity key:
+            // require an exact, valid 33-byte compressed key for this host.
+            let agent_key = multi_quote
+                .delivery_agent_identity_key_by_host
+                .get(&host)
+                .map(String::as_str)
+                .filter(|k| is_valid_compressed_pubkey_hex(k));
+
+            // Generate per-recipient HMAC messageIds aligned with `recipients`.
+            let mut recipients_vec = Vec::with_capacity(group.len());
+            let mut message_ids = Vec::with_capacity(group.len());
+            for rq in &group {
+                let msg_id = encryption::generate_message_id(
+                    self.wallet(),
+                    &params.body,
+                    &rq.recipient,
+                    self.originator(),
+                )
+                .await?;
+                recipients_vec.push(rq.recipient.clone());
+                message_ids.push(msg_id);
+            }
+
+            let needs_payment = group
                 .iter()
-                .map(|rq| {
-                    let host = recipient_hosts
-                        .get(&rq.recipient)
-                        .cloned()
-                        .unwrap_or_else(|| self.host().to_string());
-                    let agent_key = multi_quote
-                        .delivery_agent_identity_key_by_host
-                        .get(&host)
-                        .cloned()
-                        .unwrap_or_default();
-                    (
-                        rq.recipient.clone(),
-                        rq.delivery_fee,
-                        rq.recipient_fee,
-                        agent_key,
-                    )
-                })
-                .collect();
+                .any(|rq| rq.delivery_fee > 0 || rq.recipient_fee > 0);
+            let batch_payment = if needs_payment {
+                match self
+                    .create_message_payment_batch(&group, agent_key, None)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        for rq in &group {
+                            failed.push(FailedRecipient {
+                                recipient: rq.recipient.clone(),
+                                error: e.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
 
-            match self
-                .create_message_payment_batch_from_tuples(&pairs_for_payment, None)
-                .await
-            {
-                Ok(p) => Some(p),
+            let request = SendBatchMessageRequest {
+                message: SendBatchMessageParams {
+                    recipients: recipients_vec.clone(),
+                    message_box: params.message_box.clone(),
+                    message_id: message_ids.clone(),
+                    body: SendBatchBody::Shared(params.body.clone()),
+                },
+                payment: batch_payment,
+            };
+
+            let body_bytes = serde_json::to_vec(&request)?;
+            let url = crate::host::message_box_endpoint(&host, "/sendMessage")?;
+            let post_res = self
+                .post_budgeted(&host, &url, body_bytes, self.rate_limit_deadline())
+                .await;
+
+            match post_res.and_then(|resp| {
+                check_status_error(&resp.body)?;
+                Ok(resp)
+            }) {
+                Ok(resp) => match serde_json::from_slice::<SendMessageResponse>(&resp.body) {
+                    Ok(parsed) => {
+                        if let Some(results) = parsed.results {
+                            let allowed_set: HashSet<String> = recipients_vec
+                                .iter()
+                                .map(|r| r.trim().to_ascii_lowercase())
+                                .collect();
+                            let mut returned_set: HashSet<String> =
+                                HashSet::with_capacity(results.len());
+                            for item in results {
+                                let norm = item.recipient.trim().to_ascii_lowercase();
+                                if allowed_set.contains(&norm) && returned_set.insert(norm) {
+                                    sent.push(item);
+                                }
+                            }
+                            let omit_reason = if returned_set.is_empty() {
+                                "relay returned empty results array for batch send"
+                            } else {
+                                "recipient omitted from relay batch response"
+                            };
+                            for recipient in &recipients_vec {
+                                if !returned_set.contains(&recipient.trim().to_ascii_lowercase()) {
+                                    failed.push(FailedRecipient {
+                                        recipient: recipient.clone(),
+                                        error: omit_reason.to_string(),
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        for (recipient, message_id) in recipients_vec.into_iter().zip(message_ids) {
+                            sent.push(SentRecipient {
+                                recipient,
+                                message_id,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let err_msg = format!("invalid relay batch send response: {err}");
+                        for recipient in recipients_vec {
+                            failed.push(FailedRecipient {
+                                recipient,
+                                error: err_msg.clone(),
+                            });
+                        }
+                    }
+                },
                 Err(e) => {
-                    // If batch payment creation fails, all sendable recipients fail.
-                    let failed_entries: Vec<FailedRecipient> = sendable
-                        .iter()
-                        .map(|rq| FailedRecipient {
-                            recipient: rq.recipient.clone(),
-                            error: e.to_string(),
-                        })
-                        .collect();
-                    return Ok(SendListResult {
-                        status: "error".to_string(),
-                        description: "Batch payment creation failed".to_string(),
-                        sent: vec![],
-                        blocked,
-                        failed: failed_entries,
-                        totals: None,
-                    });
+                    let err_msg = e.to_string();
+                    for recipient in recipients_vec {
+                        failed.push(FailedRecipient {
+                            recipient,
+                            error: err_msg.clone(),
+                        });
+                    }
                 }
             }
-        } else {
-            None
-        };
-
-        // Send to each recipient individually.
-        let mut sent: Vec<SentRecipient> = Vec::new();
-        let mut failed: Vec<FailedRecipient> = Vec::new();
-
-        for rq in &sendable {
-            let host = recipient_hosts
-                .get(&rq.recipient)
-                .cloned()
-                .unwrap_or_else(|| self.host().to_string());
-
-            match self
-                .send_message_to_host(
-                    &host,
-                    &rq.recipient,
-                    &params.message_box,
-                    &params.body,
-                    skip_enc,
-                    false, // payment already prepared
-                    None,
-                    batch_payment.clone(),
-                )
-                .await
-            {
-                Ok(msg_id) => sent.push(SentRecipient {
-                    recipient: rq.recipient.clone(),
-                    message_id: msg_id,
-                }),
-                Err(e) => failed.push(FailedRecipient {
-                    recipient: rq.recipient.clone(),
-                    error: e.to_string(),
-                }),
-            }
         }
 
+        let status = if sent.is_empty() {
+            "error"
+        } else if failed.is_empty() && blocked.is_empty() {
+            "success"
+        } else {
+            "partial"
+        };
+
         Ok(SendListResult {
-            status: "success".to_string(),
-            description: format!("Sent to {} recipients", sent.len()),
+            status: status.to_string(),
+            description: format!(
+                "Sent to {} of {} recipients ({} blocked, {} failed).",
+                sent.len(),
+                params.recipients.len(),
+                blocked.len(),
+                failed.len()
+            ),
             sent,
             blocked,
             failed,
@@ -978,21 +1191,23 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         })
     }
 
-    /// Internal helper: create a batch payment from pre-resolved (recipient, delivery_fee, recipient_fee, agent_key) tuples.
+    /// Internal helper: create a canonical batch payment for one host group.
     ///
-    /// TS PARITY (must match `createMessagePaymentBatch` exactly):
-    /// - Protocol: `[2, "3241645161d8"]` for ALL key derivations
-    /// - Nonces: `Random(32)` + base64 encode
-    /// - Delivery fee senderIdentityKey: current user's identity key
-    /// - Recipient fee: derived via `ProtoWallet::anyone()`, senderIdentityKey = anyone wallet's key
-    async fn create_message_payment_batch_from_tuples(
+    /// TS PARITY (`createMessagePaymentBatch`, `MessageBoxClient.ts:4697-4845`):
+    /// - Index 0 (when `total_delivery_fee > 0`): ONE aggregated server delivery-fee output
+    ///   equal to `delivery_fee_per_recipient * group.len()`, derived with `[2, "3241645161d8"]`
+    ///   and `counterparty = server_identity_key`.
+    /// - Subsequent indices: one output per recipient with `recipient_fee > 0`, derived via
+    ///   `ProtoWallet::anyone()` with `senderIdentityKey = anyone_id_hex`.
+    /// - Bound-tx verification via `verify_bound_payment_tx`.
+    async fn create_message_payment_batch(
         &self,
-        tuples: &[(String, i64, i64, String)],
+        group: &[&crate::types::RecipientQuote],
+        server_identity_key: Option<&str>,
         description: Option<&str>,
-    ) -> Result<MessagePayment, MessageBoxError> {
+    ) -> Result<Option<WirePayment>, MessageBoxError> {
         use base64::Engine;
         use bsv::primitives::public_key::PublicKey;
-        use bsv::primitives::utils::from_hex;
         use bsv::script::templates::{ScriptTemplateLock, P2PKH};
         use bsv::wallet::interfaces::{
             CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
@@ -1000,7 +1215,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         use bsv::wallet::proto_wallet::ProtoWallet;
         use bsv::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol};
 
-        let desc = description.unwrap_or("MessageBox batch delivery fee");
+        if group.is_empty() {
+            return Ok(None);
+        }
+
+        let desc = description.unwrap_or("MessageBox delivery payment (batch)");
         let sender_identity_key = self.get_identity_key().await?;
         let anyone_wallet = ProtoWallet::anyone();
         let anyone_id = anyone_wallet
@@ -1021,136 +1240,171 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
         let anyone_id_hex = anyone_id.public_key.to_der_hex();
 
+        let delivery_fee_per_recipient = group[0].delivery_fee;
+        validate_message_fee(delivery_fee_per_recipient, false, "delivery fee")?;
+        let total_delivery_fee = (delivery_fee_per_recipient as u64)
+            .checked_mul(group.len() as u64)
+            .filter(|&fee| fee <= crate::peer_pay::MAX_BSV_SATOSHIS)
+            .ok_or_else(|| {
+                MessageBoxError::Validation("Batch server delivery fee overflow.".to_string())
+            })?;
+
         let mut outputs: Vec<CreateActionOutput> = Vec::new();
-        let mut payment_outputs: Vec<MessagePaymentOutput> = Vec::new();
+        let mut payment_outputs: Vec<PaymentOutput> = Vec::new();
 
-        for (recipient, delivery_fee, recipient_fee, agent_key) in tuples {
-            // --- Delivery fee output ---
-            if *delivery_fee > 0 && !agent_key.is_empty() {
-                let prefix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-                let suffix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-                let prefix = base64::engine::general_purpose::STANDARD.encode(&prefix_bytes);
-                let suffix = base64::engine::general_purpose::STANDARD.encode(&suffix_bytes);
-
-                let agent_pk = PublicKey::from_string(agent_key)
-                    .map_err(|e| MessageBoxError::Wallet(format!("agent key: {e}")))?;
-
-                let key = self
-                    .wallet()
-                    .get_public_key(
-                        GetPublicKeyArgs {
-                            identity_key: false,
-                            protocol_id: Some(Protocol {
-                                security_level: 2,
-                                protocol: "3241645161d8".to_string(),
-                            }),
-                            key_id: Some(format!("{prefix} {suffix}")),
-                            counterparty: Some(Counterparty {
-                                counterparty_type: CounterpartyType::Other,
-                                public_key: Some(agent_pk),
-                            }),
-                            privileged: false,
-                            privileged_reason: None,
-                            for_self: None,
-                            seek_permission: None,
-                        },
-                        self.originator(),
+        // Index 0: single aggregated server delivery fee output (if any).
+        if total_delivery_fee > 0 {
+            let server_identity_key = server_identity_key
+                .filter(|k| is_valid_compressed_pubkey_hex(k))
+                .ok_or_else(|| {
+                    MessageBoxError::Validation(
+                        "A valid 33-byte compressed delivery-agent identity key is required for batch delivery fees."
+                            .to_string(),
                     )
-                    .await
-                    .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
+                })?;
+            let prefix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+            let suffix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+            let prefix = base64::engine::general_purpose::STANDARD.encode(&prefix_bytes);
+            let suffix = base64::engine::general_purpose::STANDARD.encode(&suffix_bytes);
 
-                let hash_vec = key.public_key.to_hash();
-                let mut hash = [0u8; 20];
-                hash.copy_from_slice(&hash_vec);
-                let lock = P2PKH::from_public_key_hash(hash)
-                    .lock()
-                    .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock: {e}")))?;
-                let lock_bytes = from_hex(&lock.to_hex())
-                    .map_err(|e| MessageBoxError::Wallet(format!("hex decode: {e}")))?;
+            let agent_pk = PublicKey::from_string(server_identity_key)
+                .map_err(|e| MessageBoxError::Wallet(format!("agent key: {e}")))?;
 
-                let output_index = outputs.len() as u32;
-                outputs.push(CreateActionOutput {
-                    locking_script: Some(lock_bytes),
-                    satoshis: *delivery_fee as u64,
-                    output_description: format!("Delivery fee for {}", recipient),
-                    basket: None,
-                    custom_instructions: None,
-                    tags: None,
-                });
-                payment_outputs.push(MessagePaymentOutput {
-                    output_index,
-                    derivation_prefix: prefix.as_bytes().to_vec(),
-                    derivation_suffix: suffix.as_bytes().to_vec(),
+            let key = self
+                .wallet()
+                .get_public_key(
+                    GetPublicKeyArgs {
+                        identity_key: false,
+                        protocol_id: Some(Protocol {
+                            security_level: 2,
+                            protocol: "3241645161d8".to_string(),
+                        }),
+                        key_id: Some(format!("{prefix} {suffix}")),
+                        counterparty: Some(Counterparty {
+                            counterparty_type: CounterpartyType::Other,
+                            public_key: Some(agent_pk),
+                        }),
+                        privileged: false,
+                        privileged_reason: None,
+                        for_self: None,
+                        seek_permission: None,
+                    },
+                    self.originator(),
+                )
+                .await
+                .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
+
+            let hash_vec = key.public_key.to_hash();
+            let mut hash = [0u8; 20];
+            hash.copy_from_slice(&hash_vec);
+            let lock = P2PKH::from_public_key_hash(hash)
+                .lock()
+                .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock: {e}")))?;
+            let lock_bytes = lock.to_binary();
+
+            let output_index = outputs.len() as u32;
+            outputs.push(CreateActionOutput {
+                locking_script: Some(lock_bytes),
+                satoshis: total_delivery_fee,
+                output_description: "MessageBox server delivery fee (batch)".to_string(),
+                basket: None,
+                custom_instructions: Some(
+                    serde_json::json!({
+                        "derivationPrefix": prefix,
+                        "derivationSuffix": suffix,
+                        "recipientIdentityKey": server_identity_key,
+                    })
+                    .to_string(),
+                ),
+                tags: None,
+            });
+            payment_outputs.push(PaymentOutput {
+                output_index,
+                protocol: "wallet payment".to_string(),
+                payment_remittance: Some(PaymentRemittanceInfo {
+                    derivation_prefix: prefix,
+                    derivation_suffix: suffix,
                     sender_identity_key: sender_identity_key.clone(),
-                });
+                }),
+                insertion_remittance: None,
+            });
+        }
+
+        // Subsequent indices: per-recipient fee outputs.
+        for rq in group {
+            validate_message_fee(rq.recipient_fee, false, "recipient fee")?;
+            if rq.recipient_fee <= 0 {
+                continue;
             }
+            let prefix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+            let suffix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+            let prefix = base64::engine::general_purpose::STANDARD.encode(&prefix_bytes);
+            let suffix = base64::engine::general_purpose::STANDARD.encode(&suffix_bytes);
 
-            // --- Recipient fee output ---
-            if *recipient_fee > 0 {
-                let prefix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-                let suffix_bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-                let prefix = base64::engine::general_purpose::STANDARD.encode(&prefix_bytes);
-                let suffix = base64::engine::general_purpose::STANDARD.encode(&suffix_bytes);
+            let recipient_pk = PublicKey::from_string(&rq.recipient)
+                .map_err(|e| MessageBoxError::Wallet(format!("recipient key: {e}")))?;
 
-                let recipient_pk = PublicKey::from_string(recipient)
-                    .map_err(|e| MessageBoxError::Wallet(format!("recipient key: {e}")))?;
+            let key = anyone_wallet
+                .get_public_key(
+                    GetPublicKeyArgs {
+                        identity_key: false,
+                        protocol_id: Some(Protocol {
+                            security_level: 2,
+                            protocol: "3241645161d8".to_string(),
+                        }),
+                        key_id: Some(format!("{prefix} {suffix}")),
+                        counterparty: Some(Counterparty {
+                            counterparty_type: CounterpartyType::Other,
+                            public_key: Some(recipient_pk),
+                        }),
+                        privileged: false,
+                        privileged_reason: None,
+                        for_self: None,
+                        seek_permission: None,
+                    },
+                    None,
+                )
+                .await
+                .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
 
-                // TS: uses anyoneWallet for recipient fee key derivation
-                let key = anyone_wallet
-                    .get_public_key(
-                        GetPublicKeyArgs {
-                            identity_key: false,
-                            protocol_id: Some(Protocol {
-                                security_level: 2,
-                                protocol: "3241645161d8".to_string(),
-                            }),
-                            key_id: Some(format!("{prefix} {suffix}")),
-                            counterparty: Some(Counterparty {
-                                counterparty_type: CounterpartyType::Other,
-                                public_key: Some(recipient_pk),
-                            }),
-                            privileged: false,
-                            privileged_reason: None,
-                            for_self: None,
-                            seek_permission: None,
-                        },
-                        None,
-                    )
-                    .await
-                    .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
+            let hash_vec = key.public_key.to_hash();
+            let mut hash = [0u8; 20];
+            hash.copy_from_slice(&hash_vec);
+            let lock = P2PKH::from_public_key_hash(hash)
+                .lock()
+                .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock: {e}")))?;
+            let lock_bytes = lock.to_binary();
 
-                let hash_vec = key.public_key.to_hash();
-                let mut hash = [0u8; 20];
-                hash.copy_from_slice(&hash_vec);
-                let lock = P2PKH::from_public_key_hash(hash)
-                    .lock()
-                    .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock: {e}")))?;
-                let lock_bytes = from_hex(&lock.to_hex())
-                    .map_err(|e| MessageBoxError::Wallet(format!("hex decode: {e}")))?;
-
-                let output_index = outputs.len() as u32;
-                outputs.push(CreateActionOutput {
-                    locking_script: Some(lock_bytes),
-                    satoshis: *recipient_fee as u64,
-                    output_description: format!("Recipient fee for {}", recipient),
-                    basket: None,
-                    custom_instructions: None,
-                    tags: None,
-                });
-                payment_outputs.push(MessagePaymentOutput {
-                    output_index,
-                    derivation_prefix: prefix.as_bytes().to_vec(),
-                    derivation_suffix: suffix.as_bytes().to_vec(),
+            let output_index = outputs.len() as u32;
+            outputs.push(CreateActionOutput {
+                locking_script: Some(lock_bytes),
+                satoshis: rq.recipient_fee as u64,
+                output_description: format!("Recipient fee for {}", rq.recipient),
+                basket: None,
+                custom_instructions: Some(
+                    serde_json::json!({
+                        "derivationPrefix": prefix,
+                        "derivationSuffix": suffix,
+                        "recipientIdentityKey": rq.recipient,
+                    })
+                    .to_string(),
+                ),
+                tags: None,
+            });
+            payment_outputs.push(PaymentOutput {
+                output_index,
+                protocol: "wallet payment".to_string(),
+                payment_remittance: Some(PaymentRemittanceInfo {
+                    derivation_prefix: prefix,
+                    derivation_suffix: suffix,
                     sender_identity_key: anyone_id_hex.clone(),
-                });
-            }
+                }),
+                insertion_remittance: None,
+            });
         }
 
         if outputs.is_empty() {
-            return Ok(MessagePayment {
-                tx: vec![],
-                outputs: vec![],
-            });
+            return Ok(None);
         }
 
         let create_result = self
@@ -1160,12 +1414,13 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     description: desc.to_string(),
                     input_beef: None,
                     inputs: None,
-                    outputs: Some(outputs),
+                    outputs: Some(outputs.clone()),
                     lock_time: None,
                     version: None,
                     labels: Some(vec!["messagebox".to_string()]),
                     options: Some(CreateActionOptions {
                         randomize_outputs: BooleanDefaultTrue(Some(false)),
+                        accept_delayed_broadcast: BooleanDefaultTrue(Some(false)),
                         ..Default::default()
                     }),
                     reference: None,
@@ -1179,25 +1434,116 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .tx
             .ok_or_else(|| MessageBoxError::Wallet("create_action returned no tx".to_string()))?;
 
-        Ok(MessagePayment {
+        verify_bound_payment_tx(&tx, &outputs)?;
+
+        Ok(Some(WirePayment {
             tx,
             outputs: payment_outputs,
-        })
+            description: desc.to_string(),
+            labels: None,
+            seek_permission: None,
+        }))
+    }
+
+    /// Fetch one or more pages of raw messages from a single host according to `options`.
+    async fn fetch_message_pages(
+        &self,
+        host: &str,
+        message_box: &str,
+        options: &ListMessagesOptions,
+    ) -> Result<Vec<ServerPeerMessage>, MessageBoxError> {
+        let (mut offset, total_limit, requested_page_size, maximum_pages) =
+            validate_list_options(options)?;
+        let mut messages: Vec<ServerPeerMessage> = Vec::new();
+        let mut page: usize = 0;
+
+        while page < maximum_pages {
+            let remaining = total_limit.map(|t| t.saturating_sub(messages.len() as u64));
+            if remaining == Some(0) {
+                return Ok(messages);
+            }
+            let page_limit = match (requested_page_size, remaining) {
+                (Some(ps), Some(rem)) => Some(ps.min(rem)),
+                (Some(ps), None) => Some(ps),
+                (None, rem) => rem,
+            };
+            let wire_offset = if page == 0 && options.offset.is_none() && options.skip.is_none() {
+                None
+            } else {
+                Some(offset)
+            };
+            let params = ListMessagesParams {
+                message_box: message_box.to_string(),
+                offset: wire_offset,
+                limit: page_limit,
+                message_id: options.message_id.clone(),
+            };
+            let body_bytes = serde_json::to_vec(&params)?;
+            let url = crate::host::message_box_endpoint(host, "/listMessages")?;
+            let response = self
+                .post_budgeted(host, &url, body_bytes, self.rate_limit_deadline())
+                .await?;
+            // Strongest boundary available with AuthFetch: it has already buffered
+            // `body: Vec<u8>`, but no JSON inspection or second body copy has occurred here.
+            let list_response = parse_bounded_list_response(&response.body)?;
+            let page_count = list_response.messages.len();
+            let has_more = list_response.has_more == Some(true);
+            let next_offset_res = if has_more {
+                Some(next_message_page_offset(
+                    &list_response,
+                    page_count,
+                    offset,
+                    requested_page_size,
+                ))
+            } else {
+                None
+            };
+
+            if let Some(rem) = remaining {
+                messages.extend(list_response.messages.into_iter().take(rem as usize));
+            } else {
+                messages.extend(list_response.messages);
+            }
+
+            if !has_more || total_limit.is_some_and(|t| messages.len() as u64 >= t) {
+                return Ok(messages);
+            }
+            if let Some(res) = next_offset_res {
+                offset = res?;
+            }
+            page += 1;
+        }
+
+        Err(MessageBoxError::Validation(format!(
+            "Message Box pagination exceeded {maximum_pages} pages; acknowledge messages, raise maxPages, or set an application-level limit."
+        )))
     }
 
     /// Retrieve messages from an inbox without payment internalization.
     ///
-    /// Calls `/listMessages` and auto-decrypts each message body.
-    ///
-    /// PARITY: passes `originator: None` to `try_decrypt_message`, matching
-    /// the TS `listMessagesLite` which omits originator (Pitfall 4).
+    /// Calls `/listMessages` and auto-decrypts each message body using `self.originator()`.
     pub async fn list_messages_lite(
         &self,
         message_box: &str,
         override_host: Option<&str>,
     ) -> Result<Vec<ServerPeerMessage>, MessageBoxError> {
+        self.list_messages_lite_with_options(
+            message_box,
+            &ListMessagesOptions::default(),
+            override_host,
+        )
+        .await
+    }
+
+    /// Retrieve messages from one host with pagination/filter options and without payment internalization.
+    pub async fn list_messages_lite_with_options(
+        &self,
+        message_box: &str,
+        options: &ListMessagesOptions,
+        override_host: Option<&str>,
+    ) -> Result<Vec<ServerPeerMessage>, MessageBoxError> {
         let detailed = self
-            .list_messages_lite_detailed(message_box, override_host)
+            .list_messages_lite_detailed_with_options(message_box, options, override_host)
             .await?;
         Ok(detailed
             .into_iter()
@@ -1207,7 +1553,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Retrieve messages from one host with explicit payment outcomes.
     ///
-    /// The inner message is decrypted exactly as in `list_messages_lite`, while
+    /// The inner message is decrypted with `self.originator()`, while
     /// every payment is reported as `Skipped` and its byte-exact outer envelope
     /// is retained for a later accepting list or application-managed retry.
     pub async fn list_messages_lite_detailed(
@@ -1215,110 +1561,168 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         message_box: &str,
         override_host: Option<&str>,
     ) -> Result<Vec<PaymentAwareServerPeerMessage>, MessageBoxError> {
+        self.list_messages_lite_detailed_with_options(
+            message_box,
+            &ListMessagesOptions::default(),
+            override_host,
+        )
+        .await
+    }
+
+    /// Retrieve messages from one host with pagination/filter options and explicit payment outcomes.
+    pub async fn list_messages_lite_detailed_with_options(
+        &self,
+        message_box: &str,
+        options: &ListMessagesOptions,
+        override_host: Option<&str>,
+    ) -> Result<Vec<PaymentAwareServerPeerMessage>, MessageBoxError> {
+        const BODY_PROCESS_CONCURRENCY: usize = 4;
         let host = self.assert_initialized(override_host).await?;
-        let params = ListMessagesParams {
-            message_box: message_box.to_string(),
-        };
-        let body_bytes = serde_json::to_vec(&params)?;
-        let url = format!("{host}/listMessages");
-        let response = self
-            .post_budgeted(host, &url, body_bytes, self.rate_limit_deadline())
-            .await?;
-        // Strongest boundary available with AuthFetch: it has already buffered
-        // `body: Vec<u8>`, but no JSON inspection or second body copy has occurred here.
-        let list_response = parse_bounded_list_response(&response.body)?;
-        let mut result = Vec::with_capacity(list_response.messages.len());
-        for mut message in list_response.messages {
-            let processed = self
-                .process_listed_body(&message.body, &message.sender, false, None)
-                .await;
-            message.body = processed.inner_body;
-            message.authenticated_decrypt = processed.authenticated_decrypt;
-            result.push(PaymentAwareServerPeerMessage {
-                message,
-                payment_outcome: processed.payment_outcome,
-                raw_payment_envelope: processed.raw_payment_envelope,
-            });
-        }
+        let raw_messages = self.fetch_message_pages(host, message_box, options).await?;
+        let result = stream::iter(raw_messages)
+            .map(|mut message| async move {
+                let processed = self
+                    .process_listed_body(&message.body, &message.sender, false, self.originator())
+                    .await;
+                message.body = processed.inner_body;
+                message.authenticated_decrypt = processed.authenticated_decrypt;
+                PaymentAwareServerPeerMessage {
+                    message,
+                    payment_outcome: processed.payment_outcome,
+                    raw_payment_envelope: processed.raw_payment_envelope,
+                }
+            })
+            .buffered(BODY_PROCESS_CONCURRENCY)
+            .collect()
+            .await;
         Ok(result)
     }
 
     /// Retrieve messages from an inbox with optional server payment internalization.
-    ///
-    /// Unlike `list_messages_lite`, this method:
-    /// - Returns `Vec<PeerMessage>` (not `Vec<ServerPeerMessage>`) with `recipient`
-    ///   populated from `get_identity_key()` and `message_box` from the parameter.
-    /// - Parses the server's `{ message, payment }` wrapper body format.
-    /// - When `accept_payments` is true, internalizes the server recipient-fee payment.
-    ///
-    /// Multi-host: queries all hosts advertised by this identity concurrently and
-    /// deduplicates results by `message_id`. Matches TS `Promise.allSettled` semantics:
-    /// if at least one host succeeds, partial results are returned. If every host
-    /// fails, returns this client's own host's error.
-    ///
-    /// NOTE: This handles the server delivery-fee payment wrapper, NOT PeerPay
-    /// PaymentTokens (peer-to-peer). PeerPay tokens are handled by `list_incoming_payments`.
     pub async fn list_messages(
         &self,
         message_box: &str,
         accept_payments: bool,
         override_host: Option<&str>,
     ) -> Result<Vec<PeerMessage>, MessageBoxError> {
+        self.list_messages_with_options(
+            message_box,
+            accept_payments,
+            &ListMessagesOptions::default(),
+            override_host,
+        )
+        .await
+    }
+
+    /// Retrieve messages from an inbox with pagination/filter options and optional payment internalization.
+    pub async fn list_messages_with_options(
+        &self,
+        message_box: &str,
+        accept_payments: bool,
+        options: &ListMessagesOptions,
+        override_host: Option<&str>,
+    ) -> Result<Vec<PeerMessage>, MessageBoxError> {
         let detailed = self
-            .list_messages_detailed(message_box, accept_payments, override_host)
+            .list_messages_detailed_with_options(
+                message_box,
+                accept_payments,
+                options,
+                override_host,
+            )
             .await?;
         Ok(detailed.into_iter().map(into_legacy_peer_message).collect())
     }
 
     /// Retrieve messages with explicit payment outcomes and retry envelopes.
-    ///
-    /// Multi-host fetching and first-seen deduplication are identical to
-    /// `list_messages`. `message.body` contains the decrypted inner message even
-    /// when payment handling fails; inspect `payment_outcome` before acknowledging.
     pub async fn list_messages_detailed(
         &self,
         message_box: &str,
         accept_payments: bool,
         override_host: Option<&str>,
     ) -> Result<Vec<PaymentAwarePeerMessage>, MessageBoxError> {
+        self.list_messages_detailed_with_options(
+            message_box,
+            accept_payments,
+            &ListMessagesOptions::default(),
+            override_host,
+        )
+        .await
+    }
+
+    /// Retrieve messages with pagination/filter options, explicit payment outcomes, and retry envelopes.
+    pub async fn list_messages_detailed_with_options(
+        &self,
+        message_box: &str,
+        accept_payments: bool,
+        options: &ListMessagesOptions,
+        override_host: Option<&str>,
+    ) -> Result<Vec<PaymentAwarePeerMessage>, MessageBoxError> {
         let host = self.assert_initialized(override_host).await?;
+        validate_list_options(options)?;
 
         if override_host.is_some() {
-            return self
-                .list_messages_detailed_from_host(host, message_box, accept_payments)
-                .await;
+            let mut items = self
+                .list_messages_detailed_from_host(host, message_box, accept_payments, options)
+                .await?;
+            items.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.0.message.message_id.cmp(&b.0.message.message_id))
+            });
+            return Ok(items.into_iter().map(|(m, _)| m).collect());
         }
 
         let hosts = self.fan_out_hosts().await?;
         if hosts.len() == 1 {
-            return self
-                .list_messages_detailed_from_host(self.host(), message_box, accept_payments)
-                .await;
+            let mut items = self
+                .list_messages_detailed_from_host(
+                    self.host(),
+                    message_box,
+                    accept_payments,
+                    options,
+                )
+                .await?;
+            items.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.0.message.message_id.cmp(&b.0.message.message_id))
+            });
+            return Ok(items.into_iter().map(|(m, _)| m).collect());
         }
-        self.list_messages_detailed_on_hosts(&hosts, message_box, accept_payments)
+        self.list_messages_detailed_on_hosts(&hosts, message_box, accept_payments, options)
             .await
     }
 
-    /// Lists `message_box` on every host in `hosts` at once and keeps the
-    /// first copy of each message id. Fails only when every host fails, with
-    /// the first host's error.
+    /// Lists `message_box` on every host in `hosts` at once, keeps the first
+    /// copy of each message id, sorts newest-first by `created_at` descending
+    /// (with deterministic `message_id` tie-breaking), and then applies
+    /// `options.limit` if set.
     async fn list_messages_detailed_on_hosts(
         &self,
         hosts: &[String],
         message_box: &str,
         accept_payments: bool,
+        options: &ListMessagesOptions,
     ) -> Result<Vec<PaymentAwarePeerMessage>, MessageBoxError> {
         let futures: Vec<_> = hosts
             .iter()
-            .map(|host| self.list_messages_detailed_from_host(host, message_box, accept_payments))
+            .map(|host| {
+                self.list_messages_detailed_from_host(host, message_box, accept_payments, options)
+            })
             .collect();
         let listed = answers_or_first_error(join_all(futures).await)?;
         let mut seen = HashSet::new();
-        Ok(listed
+        let mut deduped: Vec<(PaymentAwarePeerMessage, String)> = listed
             .into_iter()
             .flatten()
-            .filter(|receipt| seen.insert(receipt.message.message_id.clone()))
-            .collect())
+            .filter(|(receipt, _)| seen.insert(receipt.message.message_id.clone()))
+            .collect();
+        deduped.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.message.message_id.cmp(&b.0.message.message_id))
+        });
+        if let Some(limit) = options.limit {
+            deduped.truncate(limit as usize);
+        }
+        Ok(deduped.into_iter().map(|(m, _)| m).collect())
     }
 
     /// The hosts a list or acknowledgement without an `override_host` goes
@@ -1344,45 +1748,42 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         Ok(hosts)
     }
 
-    /// Retrieve detailed messages from a single explicit host.
-    ///
-    /// Core implementation extracted so `list_messages_detailed` can call it per-host
-    /// for multi-host deduplication without repeating internalization logic.
+    /// Retrieve detailed messages (with `created_at` sort key) from a single explicit host.
     async fn list_messages_detailed_from_host(
         &self,
         host: &str,
         message_box: &str,
         accept_payments: bool,
-    ) -> Result<Vec<PaymentAwarePeerMessage>, MessageBoxError> {
+        options: &ListMessagesOptions,
+    ) -> Result<Vec<(PaymentAwarePeerMessage, String)>, MessageBoxError> {
+        const BODY_PROCESS_CONCURRENCY: usize = 4;
         let identity_key = self.get_identity_key().await?;
-        let params = ListMessagesParams {
-            message_box: message_box.to_string(),
-        };
-        let body_bytes = serde_json::to_vec(&params)?;
-        let url = format!("{host}/listMessages");
-        let response = self
-            .post_budgeted(host, &url, body_bytes, self.rate_limit_deadline())
-            .await?;
-        // Keep the full and lite host paths on the same pre-deserialization bound.
-        let list_response = parse_bounded_list_response(&response.body)?;
+        let raw_messages = self.fetch_message_pages(host, message_box, options).await?;
+        let recipient_ref = identity_key.as_str();
 
-        let mut result = Vec::with_capacity(list_response.messages.len());
-        for msg in list_response.messages {
-            let processed = self
-                .process_listed_body(&msg.body, &msg.sender, accept_payments, self.originator())
-                .await;
-            result.push(PaymentAwarePeerMessage {
-                message: PeerMessage {
-                    message_id: msg.message_id,
-                    sender: msg.sender,
-                    recipient: identity_key.clone(),
-                    message_box: message_box.to_string(),
-                    body: processed.inner_body,
-                },
-                payment_outcome: processed.payment_outcome,
-                raw_payment_envelope: processed.raw_payment_envelope,
-            });
-        }
+        let result = stream::iter(raw_messages)
+            .map(|msg| async move {
+                let processed = self
+                    .process_listed_body(&msg.body, &msg.sender, accept_payments, self.originator())
+                    .await;
+                (
+                    PaymentAwarePeerMessage {
+                        message: PeerMessage {
+                            message_id: msg.message_id,
+                            sender: msg.sender,
+                            recipient: recipient_ref.to_string(),
+                            message_box: message_box.to_string(),
+                            body: processed.inner_body,
+                        },
+                        payment_outcome: processed.payment_outcome,
+                        raw_payment_envelope: processed.raw_payment_envelope,
+                    },
+                    msg.created_at,
+                )
+            })
+            .buffered(BODY_PROCESS_CONCURRENCY)
+            .collect()
+            .await;
 
         Ok(result)
     }
@@ -1402,13 +1803,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 None => ListMessagePaymentOutcome::NoPayment,
                 Some(_) if !accept_payments => ListMessagePaymentOutcome::Skipped,
                 Some(Err(())) => ListMessagePaymentOutcome::Unprocessable,
-                Some(Ok(payment)) => match build_internalize_args(payment) {
-                    Err(()) => ListMessagePaymentOutcome::Unprocessable,
-                    Ok(args) => match self.wallet().internalize_action(args, originator).await {
-                        Ok(result) if result.accepted => ListMessagePaymentOutcome::Internalized,
-                        Ok(_) => ListMessagePaymentOutcome::Declined,
-                        Err(_) => ListMessagePaymentOutcome::Failed,
-                    },
+                Some(Ok(args)) => match self.wallet().internalize_action(args, originator).await {
+                    Ok(result) if result.accepted => ListMessagePaymentOutcome::Internalized,
+                    Ok(_) => ListMessagePaymentOutcome::Declined,
+                    Err(_) => ListMessagePaymentOutcome::Failed,
                 },
             }
         };
@@ -1450,13 +1848,19 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         message_ids: Vec<String>,
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
+        let host = self.assert_initialized(override_host).await?;
+        let fan_out = if override_host.is_some() {
+            None
+        } else {
+            Some(self.fan_out_hosts().await?)
+        };
+
         let flight = crate::client::AckInFlight::begin(&self.acked_ids, &message_ids);
         let grace = if flight.repeat {
             std::time::Duration::ZERO
         } else {
             ACK_GRACE
         };
-        let host = self.assert_initialized(override_host).await?;
 
         if override_host.is_some() {
             return self
@@ -1465,7 +1869,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         }
 
         // Multi-host fan-out: ack on all known hosts concurrently.
-        let hosts = self.fan_out_hosts().await?;
+        let hosts = fan_out.unwrap_or_default();
         if hosts.len() == 1 {
             return self
                 .acknowledge_message_on_host(self.host(), &message_ids, grace)
@@ -1505,22 +1909,89 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 /// live message before it stores it.
 const ACK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Acknowledges a repeat of an acknowledged id on `host`, once. Not found
-/// means the row is gone, or is not stored yet; the poll lists a stored row
-/// again and this runs again, so it is not retried.
+/// Acknowledges a batch of repeated acknowledged ids on `host`.
+///
+/// If the relay rejects a multi-ID batch with `400 ERR_INVALID_ACKNOWLEDGMENT`
+/// (e.g., because one ID was already deleted or not yet persisted), the batch
+/// is bisected iteratively so the single stale/missing ID cannot poison
+/// healthy sibling IDs in the same batch. Small failing slices (`<= 4`) fan out
+/// concurrently so worst-case stale batches avoid `2N - 1` sequential RTTs.
+pub(crate) async fn reacknowledge_batch_on_host(
+    http: &RelayHttp,
+    host: &str,
+    message_ids: &[String],
+) {
+    const LEAF_FANOUT: usize = 4;
+    const MAX_BISECT_PROBES: usize = 64;
+
+    if message_ids.is_empty() {
+        return;
+    }
+    let mut stack: Vec<&[String]> = vec![message_ids];
+    let mut probes: usize = 0;
+    while let Some(slice) = stack.pop() {
+        probes += 1;
+        if probes > MAX_BISECT_PROBES {
+            tracing::warn!(
+                remaining = slice.len(),
+                "re-ack bisection probe cap reached; deferring remainder"
+            );
+            break;
+        }
+        match acknowledge_on_host_within(http, host, slice, std::time::Duration::ZERO).await {
+            Ok(()) => {}
+            Err(MessageBoxError::Relay(err))
+                if err.status == 400 && err.code == "ERR_INVALID_ACKNOWLEDGMENT" =>
+            {
+                if slice.len() > LEAF_FANOUT {
+                    let mid = slice.len() / 2;
+                    stack.push(&slice[mid..]);
+                    stack.push(&slice[..mid]);
+                } else if slice.len() > 1 {
+                    let futs = slice.iter().map(|id| {
+                        let single = std::slice::from_ref(id);
+                        async move {
+                            if let Err(e) = acknowledge_on_host_within(
+                                http,
+                                host,
+                                single,
+                                std::time::Duration::ZERO,
+                            )
+                            .await
+                            {
+                                let stale = matches!(
+                                    &e,
+                                    MessageBoxError::Relay(r)
+                                        if r.status == 400 && r.code == "ERR_INVALID_ACKNOWLEDGMENT"
+                                );
+                                if !stale {
+                                    tracing::warn!(
+                                        message_id = %id,
+                                        error = %e,
+                                        "could not acknowledge repeated acknowledged message"
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    join_all(futs).await;
+                }
+            }
+            Err(e) => tracing::warn!(
+                count = slice.len(),
+                first_message_id = %slice[0],
+                error = %e,
+                "could not acknowledge repeated acknowledged message(s)"
+            ),
+        }
+    }
+}
+
+/// Acknowledges a repeat of an acknowledged id on `host`, once.
+#[cfg(test)]
 pub(crate) async fn reacknowledge_on_host(http: &RelayHttp, host: &str, message_id: String) {
     let ids = [message_id];
-    match acknowledge_on_host_within(http, host, &ids, std::time::Duration::ZERO).await {
-        Ok(()) => {}
-        Err(MessageBoxError::Relay {
-            status: 400, code, ..
-        }) if code == "ERR_INVALID_ACKNOWLEDGMENT" => {}
-        Err(e) => tracing::warn!(
-            message_id = %ids[0],
-            error = %e,
-            "could not acknowledge a repeat of an acknowledged message"
-        ),
-    }
+    reacknowledge_batch_on_host(http, host, &ids).await;
 }
 
 /// Acknowledges `message_ids` on `host`, retrying `ERR_INVALID_ACKNOWLEDGMENT`
@@ -1538,7 +2009,7 @@ async fn acknowledge_on_host_within(
         message_ids: message_ids.to_vec(),
     };
     let body_bytes = serde_json::to_vec(&params)?;
-    let url = format!("{host}/acknowledgeMessage");
+    let url = crate::host::message_box_endpoint(host, "/acknowledgeMessage")?;
     let deadline = tokio::time::Instant::now() + grace;
     let mut delay = INITIAL_RETRY_DELAY;
 
@@ -1556,7 +2027,8 @@ async fn acknowledge_on_host_within(
         let error = response.error(&url);
         if !matches!(
             &error,
-            MessageBoxError::Relay { status: 400, code, .. } if code == "ERR_INVALID_ACKNOWLEDGMENT"
+            MessageBoxError::Relay(err)
+                if err.status == 400 && err.code == "ERR_INVALID_ACKNOWLEDGMENT"
         ) {
             return Err(error);
         }
@@ -1579,7 +2051,8 @@ mod tests {
     use crate::encryption::generate_message_id;
     use crate::error::MessageBoxError;
     use crate::types::{
-        AcknowledgeMessageParams, ListMessagesResponse, SendMessageParams, SendMessageRequest,
+        AcknowledgeMessageParams, ListMessagesOptions, ListMessagesResponse, SendMessageParams,
+        SendMessageRequest,
     };
     use bsv::primitives::private_key::PrivateKey;
     use bsv::remittance::types::PeerMessage;
@@ -2464,12 +2937,13 @@ mod tests {
         let wallet = ArcWallet::internalize_answering(true);
         let sender = wallet.identity_hex().await;
         let client = payment_client(wallet.clone(), None);
-        let too_many_decoded_bytes = STANDARD.encode(vec![7_u8; super::MAX_DERIVATION_BYTES + 1]);
-        assert!(too_many_decoded_bytes.len() <= super::MAX_DERIVATION_BASE64_BYTES);
+        let too_many_decoded_bytes =
+            STANDARD.encode(vec![7_u8; crate::peer_pay::MAX_DERIVATION_BYTES + 1]);
+        assert!(too_many_decoded_bytes.len() <= crate::peer_pay::MAX_DERIVATION_BASE64_BYTES);
 
         for (prefix, suffix) in [
             (
-                "A".repeat(super::MAX_DERIVATION_BASE64_BYTES + 1),
+                "A".repeat(crate::peer_pay::MAX_DERIVATION_BASE64_BYTES + 1),
                 "Bgc=".to_string(),
             ),
             ("BAU=".to_string(), too_many_decoded_bytes.clone()),
@@ -2509,7 +2983,7 @@ mod tests {
         for payment in [
             serde_json::json!({"tx": [], "outputs": [base.clone()]}),
             serde_json::json!({
-                "tx": vec![0_u8; super::MAX_PAYMENT_TX_BYTES + 1],
+                "tx": vec![0_u8; crate::peer_pay::MAX_PAYMENT_TX_BYTES + 1],
                 "outputs": [base.clone()]
             }),
             serde_json::json!({
@@ -2519,7 +2993,7 @@ mod tests {
             }),
             serde_json::json!({
                 "tx": [1],
-                "description": "x".repeat(super::MAX_PAYMENT_DESCRIPTION_BYTES + 1),
+                "description": "x".repeat(crate::peer_pay::MAX_PAYMENT_DESCRIPTION_BYTES + 1),
                 "outputs": [base.clone()]
             }),
             serde_json::json!({
@@ -2539,7 +3013,7 @@ mod tests {
                     "protocol": "basket insertion",
                     "insertionRemittance": {
                         "basket": "tokens",
-                        "customInstructions": "x".repeat(super::MAX_CUSTOM_INSTRUCTIONS_BYTES + 1)
+                        "customInstructions": "x".repeat(crate::peer_pay::MAX_CUSTOM_INSTRUCTIONS_BYTES + 1)
                     }
                 }]
             }),
@@ -2550,17 +3024,20 @@ mod tests {
                     "protocol": "basket insertion",
                     "insertionRemittance": {
                         "basket": "tokens",
-                        "tags": ["x".repeat(super::MAX_BASKET_FIELD_BYTES + 1)]
+                        "tags": ["x".repeat(crate::peer_pay::MAX_BASKET_FIELD_BYTES + 1)]
                     }
                 }]
             }),
             serde_json::json!({
                 "tx": [1],
-                "outputs": vec![base.clone(); super::MAX_PAYMENT_OUTPUTS + 1]
+                "outputs": vec![base.clone(); crate::peer_pay::MAX_PAYMENT_OUTPUTS + 1]
+            }),
+            serde_json::json!({
+                "tx": [1],
+                "outputs": [base.clone(), base.clone()]
             }),
         ] {
-            let parsed: super::ServerPayment = serde_json::from_value(payment).unwrap();
-            assert!(super::build_internalize_args(parsed).is_err());
+            assert!(super::build_internalize_args_from_value(&payment).is_err());
         }
     }
 
@@ -2690,7 +3167,7 @@ mod tests {
             .await
             .expect_err("the row never appears");
         assert!(
-            matches!(&err, MessageBoxError::Relay { status: 400, code, .. } if code == "ERR_INVALID_ACKNOWLEDGMENT"),
+            matches!(&err, MessageBoxError::Relay(r) if r.status == 400 && r.code == "ERR_INVALID_ACKNOWLEDGMENT"),
             "{err:?}"
         );
         assert!(err.to_string().contains("ERR_INVALID_ACKNOWLEDGMENT"));
@@ -2708,9 +3185,10 @@ mod tests {
         use crate::websocket::{lock_waiters, LiveSendAck, PendingAcks};
 
         let waiters = PendingAcks::default();
+        let room_id = format!("{RECIPIENT}-inbox");
         let pending = [
-            ("id-a", LiveSendAck::register(&waiters, "id-a")),
-            ("id-b", LiveSendAck::register(&waiters, "id-b")),
+            ("id-a", LiveSendAck::register(&waiters, "id-a", &room_id)),
+            ("id-b", LiveSendAck::register(&waiters, "id-b", &room_id)),
         ];
         lock_waiters(&waiters).route(
             "messageFailed",
@@ -2784,7 +3262,7 @@ mod tests {
             .await
             .expect_err("an impostor's answer is refused");
         assert!(
-            matches!(&err, MessageBoxError::RelayIdentityMismatch { observed: Some(k), .. } if k == IMPOSTOR),
+            matches!(&err, MessageBoxError::RelayIdentityMismatch(m) if m.observed.as_deref() == Some(IMPOSTOR)),
             "{err:?}"
         );
         let id = pinned
@@ -2845,7 +3323,7 @@ mod tests {
                 .await
                 .expect_err("another host");
             assert!(
-                matches!(&err, MessageBoxError::RelayHostRefused { requested, .. } if requested.starts_with(other)),
+                matches!(&err, MessageBoxError::RelayHostRefused(r) if r.requested.starts_with(other)),
                 "{other}: {err:?}"
             );
         }
@@ -2982,7 +3460,7 @@ mod tests {
             .await
             .expect_err("not found");
         assert!(
-            matches!(&error, MessageBoxError::Relay { status: 400, code, .. } if code == "ERR_INVALID_ACKNOWLEDGMENT"),
+            matches!(&error, MessageBoxError::Relay(r) if r.status == 400 && r.code == "ERR_INVALID_ACKNOWLEDGMENT"),
             "{error:?}"
         );
         assert_eq!(relay.sent().len(), 1);
@@ -3200,7 +3678,7 @@ mod tests {
         ];
         for (call, result) in calls {
             assert!(
-                matches!(result, Err(MessageBoxError::RelayHostRefused { .. })),
+                matches!(result, Err(MessageBoxError::RelayHostRefused(_))),
                 "{call}: {result:?}"
             );
         }
@@ -3250,14 +3728,11 @@ mod tests {
         relay.push(429, &[], rate_limited(30));
         let err = send("id-2").await.expect_err("past the wait");
         assert!(
-            matches!(err, MessageBoxError::RateLimited { retry_after, .. } if retry_after == s(30)),
+            matches!(&err, MessageBoxError::RateLimited(r) if r.retry_after == s(30)),
             "{err:?}"
         );
         let err = send("id-3").await.expect_err("still held");
-        assert!(
-            matches!(err, MessageBoxError::RateLimited { .. }),
-            "{err:?}"
-        );
+        assert!(matches!(err, MessageBoxError::RateLimited(_)), "{err:?}");
         assert_eq!(relay.sent().len(), 3, "a held relay gets no request");
     }
 
@@ -3268,10 +3743,7 @@ mod tests {
         let relay = ScriptedTransport::new();
         relay.push(200, &[], accepted("id-a"));
         let client = scripted_client(&relay);
-        let refused = MessageBoxError::RateLimited {
-            retry_after: std::time::Duration::from_secs(4),
-            tier: None,
-        };
+        let refused = MessageBoxError::rate_limited(std::time::Duration::from_secs(4), None);
 
         let started = tokio::time::Instant::now();
         let mode = client
@@ -3310,7 +3782,7 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(
-            matches!(&err, MessageBoxError::Relay { code, .. } if code == "ERR_INVALID_MESSAGE_ID"),
+            matches!(&err, MessageBoxError::Relay(r) if r.code == "ERR_INVALID_MESSAGE_ID"),
             "{err:?}"
         );
         assert_eq!(relay.sent().len(), 1);
@@ -3342,13 +3814,18 @@ mod tests {
             codes[at]
         };
         let code_of = |err: MessageBoxError| match err {
-            MessageBoxError::Relay { code, .. } => code,
+            MessageBoxError::Relay(r) => r.code,
             other => panic!("{other:?}"),
         };
 
         refuse_both();
         let err = client
-            .list_messages_detailed_on_hosts(&hosts, "inbox", false)
+            .list_messages_detailed_on_hosts(
+                &hosts,
+                "inbox",
+                false,
+                &ListMessagesOptions::default(),
+            )
             .await
             .expect_err("every host refused the list");
         assert_eq!(code_of(err), hosts_code(0));
@@ -3402,8 +3879,1017 @@ mod tests {
         );
         let err = request().await.expect_err("not certified");
         assert!(
-            matches!(&err, MessageBoxError::Relay { code, .. } if code == "not_certified"),
+            matches!(&err, MessageBoxError::Relay(r) if r.code == "not_certified"),
             "{err:?}"
         );
+    }
+
+    #[derive(Clone)]
+    struct PayingWallet {
+        inner: ArcWallet,
+        create_calls: Arc<std::sync::Mutex<usize>>,
+        decrypt_originators: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        tamper_first_output_sats: bool,
+    }
+
+    impl PayingWallet {
+        fn new() -> Self {
+            Self {
+                inner: ArcWallet::new(),
+                create_calls: Arc::new(std::sync::Mutex::new(0)),
+                decrypt_originators: Arc::new(std::sync::Mutex::new(Vec::new())),
+                tamper_first_output_sats: false,
+            }
+        }
+
+        fn create_call_count(&self) -> usize {
+            *self.create_calls.lock().expect("create_calls")
+        }
+
+        fn decrypt_originators(&self) -> Vec<Option<String>> {
+            self.decrypt_originators
+                .lock()
+                .expect("decrypt_originators")
+                .clone()
+        }
+    }
+
+    fn build_beef_for_outputs(outputs: &[CreateActionOutput], tamper_first_sats: bool) -> Vec<u8> {
+        use bsv::script::LockingScript;
+        use bsv::transaction::beef::BEEF_V2;
+        use bsv::transaction::{Beef, Transaction, TransactionOutput};
+
+        let mut tx = Transaction::new();
+        for (idx, out) in outputs.iter().enumerate() {
+            let script = LockingScript::from_binary(out.locking_script.as_deref().unwrap_or(&[]));
+            let sats = if tamper_first_sats && idx == 0 {
+                out.satoshis.saturating_add(1)
+            } else {
+                out.satoshis
+            };
+            tx.outputs.push(TransactionOutput {
+                satoshis: Some(sats),
+                locking_script: script,
+                change: false,
+            });
+        }
+        let raw = tx.to_bytes().expect("tx bytes");
+        let mut beef = Beef::new(BEEF_V2);
+        beef.merge_raw_tx(&raw, None).expect("merge_raw_tx");
+        let mut out = Vec::new();
+        beef.to_binary(&mut out).expect("beef binary");
+        out
+    }
+
+    #[async_trait::async_trait]
+    impl WalletInterface for PayingWallet {
+        async fn create_action(
+            &self,
+            args: CreateActionArgs,
+            _orig: Option<&str>,
+        ) -> Result<CreateActionResult, WalletError> {
+            *self.create_calls.lock().expect("create_calls") += 1;
+            let outs = args.outputs.as_deref().unwrap_or(&[]);
+            let tx_bytes = build_beef_for_outputs(outs, self.tamper_first_output_sats);
+            Ok(CreateActionResult {
+                txid: Some("00".repeat(32)),
+                tx: Some(tx_bytes),
+                no_send_change: None,
+                send_with_results: None,
+                signable_transaction: None,
+            })
+        }
+        async fn sign_action(
+            &self,
+            args: SignActionArgs,
+            orig: Option<&str>,
+        ) -> Result<SignActionResult, WalletError> {
+            self.inner.sign_action(args, orig).await
+        }
+        async fn abort_action(
+            &self,
+            args: AbortActionArgs,
+            orig: Option<&str>,
+        ) -> Result<AbortActionResult, WalletError> {
+            self.inner.abort_action(args, orig).await
+        }
+        async fn list_actions(
+            &self,
+            args: ListActionsArgs,
+            orig: Option<&str>,
+        ) -> Result<ListActionsResult, WalletError> {
+            self.inner.list_actions(args, orig).await
+        }
+        async fn internalize_action(
+            &self,
+            args: InternalizeActionArgs,
+            orig: Option<&str>,
+        ) -> Result<InternalizeActionResult, WalletError> {
+            self.inner.internalize_action(args, orig).await
+        }
+        async fn list_outputs(
+            &self,
+            args: ListOutputsArgs,
+            orig: Option<&str>,
+        ) -> Result<ListOutputsResult, WalletError> {
+            self.inner.list_outputs(args, orig).await
+        }
+        async fn relinquish_output(
+            &self,
+            args: RelinquishOutputArgs,
+            orig: Option<&str>,
+        ) -> Result<RelinquishOutputResult, WalletError> {
+            self.inner.relinquish_output(args, orig).await
+        }
+        async fn get_public_key(
+            &self,
+            args: GetPublicKeyArgs,
+            orig: Option<&str>,
+        ) -> Result<GetPublicKeyResult, WalletError> {
+            self.inner.get_public_key(args, orig).await
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            args: RevealCounterpartyKeyLinkageArgs,
+            orig: Option<&str>,
+        ) -> Result<RevealCounterpartyKeyLinkageResult, WalletError> {
+            self.inner.reveal_counterparty_key_linkage(args, orig).await
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            args: RevealSpecificKeyLinkageArgs,
+            orig: Option<&str>,
+        ) -> Result<RevealSpecificKeyLinkageResult, WalletError> {
+            self.inner.reveal_specific_key_linkage(args, orig).await
+        }
+        async fn encrypt(
+            &self,
+            args: EncryptArgs,
+            orig: Option<&str>,
+        ) -> Result<EncryptResult, WalletError> {
+            self.inner.encrypt(args, orig).await
+        }
+        async fn decrypt(
+            &self,
+            args: DecryptArgs,
+            orig: Option<&str>,
+        ) -> Result<DecryptResult, WalletError> {
+            self.decrypt_originators
+                .lock()
+                .expect("decrypt_originators")
+                .push(orig.map(str::to_string));
+            self.inner.decrypt(args, orig).await
+        }
+        async fn create_hmac(
+            &self,
+            args: CreateHmacArgs,
+            orig: Option<&str>,
+        ) -> Result<CreateHmacResult, WalletError> {
+            self.inner.create_hmac(args, orig).await
+        }
+        async fn verify_hmac(
+            &self,
+            args: VerifyHmacArgs,
+            orig: Option<&str>,
+        ) -> Result<VerifyHmacResult, WalletError> {
+            self.inner.verify_hmac(args, orig).await
+        }
+        async fn create_signature(
+            &self,
+            args: CreateSignatureArgs,
+            orig: Option<&str>,
+        ) -> Result<CreateSignatureResult, WalletError> {
+            self.inner.create_signature(args, orig).await
+        }
+        async fn verify_signature(
+            &self,
+            args: VerifySignatureArgs,
+            orig: Option<&str>,
+        ) -> Result<VerifySignatureResult, WalletError> {
+            self.inner.verify_signature(args, orig).await
+        }
+        async fn acquire_certificate(
+            &self,
+            args: AcquireCertificateArgs,
+            orig: Option<&str>,
+        ) -> Result<Certificate, WalletError> {
+            self.inner.acquire_certificate(args, orig).await
+        }
+        async fn list_certificates(
+            &self,
+            args: ListCertificatesArgs,
+            orig: Option<&str>,
+        ) -> Result<ListCertificatesResult, WalletError> {
+            self.inner.list_certificates(args, orig).await
+        }
+        async fn prove_certificate(
+            &self,
+            args: ProveCertificateArgs,
+            orig: Option<&str>,
+        ) -> Result<ProveCertificateResult, WalletError> {
+            self.inner.prove_certificate(args, orig).await
+        }
+        async fn relinquish_certificate(
+            &self,
+            args: RelinquishCertificateArgs,
+            orig: Option<&str>,
+        ) -> Result<RelinquishCertificateResult, WalletError> {
+            self.inner.relinquish_certificate(args, orig).await
+        }
+        async fn discover_by_identity_key(
+            &self,
+            args: DiscoverByIdentityKeyArgs,
+            orig: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, WalletError> {
+            self.inner.discover_by_identity_key(args, orig).await
+        }
+        async fn discover_by_attributes(
+            &self,
+            args: DiscoverByAttributesArgs,
+            orig: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, WalletError> {
+            self.inner.discover_by_attributes(args, orig).await
+        }
+        async fn is_authenticated(
+            &self,
+            orig: Option<&str>,
+        ) -> Result<AuthenticatedResult, WalletError> {
+            self.inner.is_authenticated(orig).await
+        }
+        async fn wait_for_authentication(
+            &self,
+            orig: Option<&str>,
+        ) -> Result<AuthenticatedResult, WalletError> {
+            self.inner.wait_for_authentication(orig).await
+        }
+        async fn get_height(&self, orig: Option<&str>) -> Result<GetHeightResult, WalletError> {
+            self.inner.get_height(orig).await
+        }
+        async fn get_header_for_height(
+            &self,
+            args: GetHeaderArgs,
+            orig: Option<&str>,
+        ) -> Result<GetHeaderResult, WalletError> {
+            self.inner.get_header_for_height(args, orig).await
+        }
+        async fn get_network(&self, orig: Option<&str>) -> Result<GetNetworkResult, WalletError> {
+            self.inner.get_network(orig).await
+        }
+        async fn get_version(&self, orig: Option<&str>) -> Result<GetVersionResult, WalletError> {
+            self.inner.get_version(orig).await
+        }
+    }
+
+    #[test]
+    fn verify_bound_payment_tx_accepts_valid_and_rejects_tampered_outputs() {
+        let out0 = CreateActionOutput {
+            locking_script: Some(vec![0x76, 0xa9, 0x14, 0x01, 0x88, 0xac]),
+            satoshis: 100,
+            output_description: "delivery fee".to_string(),
+            basket: None,
+            custom_instructions: None,
+            tags: None,
+        };
+        let out1 = CreateActionOutput {
+            locking_script: Some(vec![0x76, 0xa9, 0x14, 0x02, 0x88, 0xac]),
+            satoshis: 250,
+            output_description: "recipient fee".to_string(),
+            basket: None,
+            custom_instructions: None,
+            tags: None,
+        };
+        let expected = vec![out0.clone(), out1.clone()];
+        let valid_beef = build_beef_for_outputs(&expected, false);
+        super::verify_bound_payment_tx(&valid_beef, &expected).expect("matching tx accepted");
+
+        // Tampered satoshi value rejected
+        let bad_sats = build_beef_for_outputs(&expected, true);
+        assert!(super::verify_bound_payment_tx(&bad_sats, &expected).is_err());
+
+        // Reordered outputs rejected
+        let reordered = build_beef_for_outputs(&[out1, out0.clone()], false);
+        assert!(super::verify_bound_payment_tx(&reordered, &expected).is_err());
+
+        // Missing output rejected
+        let short = build_beef_for_outputs(&[out0], false);
+        assert!(super::verify_bound_payment_tx(&short, &expected).is_err());
+    }
+
+    #[tokio::test]
+    async fn send_message_to_host_quotes_target_host_and_emits_canonical_payment() {
+        let wallet = PayingWallet::new();
+        let recipient = ArcWallet::new().identity_hex().await;
+        let server_key = ArcWallet::new().identity_hex().await;
+        let relay = ScriptedTransport::new();
+        let target_host = "https://target-relay.example";
+
+        // 1. Quote on target_host with both delivery and recipient fees.
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", &server_key)],
+            json!({
+                "status": "success",
+                "quote": {
+                    "deliveryFee": 10,
+                    "recipientFee": 25
+                }
+            }),
+        );
+        // 2. sendMessage response on target_host returning results[].messageId.
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "results": [{ "recipient": recipient, "messageId": "msg-paid-1" }]
+            }),
+        );
+
+        let client = crate::MessageBoxClient::new(
+            HOST.to_string(),
+            wallet.clone(),
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_transport(relay.clone());
+
+        let msg_id = client
+            .send_message_with_options(
+                &recipient,
+                "premium_inbox",
+                "hello paid",
+                &crate::types::SendMessageOptions {
+                    skip_encryption: true,
+                    check_permissions: true,
+                    message_id: Some("msg-paid-1".to_string()),
+                    maximum_payment: Some(50),
+                },
+                Some(target_host),
+            )
+            .await
+            .expect("paid send succeeds");
+
+        assert_eq!(msg_id, "msg-paid-1");
+        let sent = relay.sent();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent[0]
+                .url
+                .starts_with(&format!("{target_host}/permissions/quote?")),
+            "quote must target override/resolved host, got {}",
+            sent[0].url
+        );
+        assert_eq!(sent[1].url, format!("{target_host}/sendMessage"));
+        let post_json = sent[1].body.as_ref().expect("sendMessage json");
+        let outputs = post_json["payment"]["outputs"]
+            .as_array()
+            .expect("payment.outputs array");
+        assert_eq!(outputs.len(), 2);
+        for (idx, out) in outputs.iter().enumerate() {
+            assert_eq!(out["outputIndex"], idx);
+            assert_eq!(out["protocol"], "wallet payment");
+            assert!(out["paymentRemittance"]["derivationPrefix"].is_string());
+            assert!(out["paymentRemittance"]["derivationSuffix"].is_string());
+            assert!(out["paymentRemittance"]["senderIdentityKey"].is_string());
+        }
+
+        // 3. Blocked recipient (-1) and maximum_payment exceeded must fail BEFORE create_action.
+        let calls_before = wallet.create_call_count();
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", &server_key)],
+            json!({ "status": "success", "quote": { "deliveryFee": 10, "recipientFee": -1 } }),
+        );
+        let err = client
+            .send_message_with_options(
+                &recipient,
+                "premium_inbox",
+                "blocked",
+                &crate::types::SendMessageOptions {
+                    skip_encryption: true,
+                    check_permissions: true,
+                    message_id: None,
+                    maximum_payment: Some(500),
+                },
+                Some(target_host),
+            )
+            .await
+            .expect_err("blocked recipient must fail");
+        assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+        assert_eq!(wallet.create_call_count(), calls_before);
+
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", &server_key)],
+            json!({ "status": "success", "quote": { "deliveryFee": 10, "recipientFee": 100 } }),
+        );
+        let err = client
+            .send_message_with_options(
+                &recipient,
+                "premium_inbox",
+                "too expensive",
+                &crate::types::SendMessageOptions {
+                    skip_encryption: true,
+                    check_permissions: true,
+                    message_id: None,
+                    maximum_payment: Some(50),
+                },
+                Some(target_host),
+            )
+            .await
+            .expect_err("over-budget payment must fail");
+        assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+        assert_eq!(wallet.create_call_count(), calls_before);
+    }
+
+    #[tokio::test]
+    async fn send_message_to_recipients_uses_single_batch_post_and_aggregated_delivery_fee() {
+        let wallet = PayingWallet::new();
+        let r1 = ArcWallet::new().identity_hex().await;
+        let r2 = ArcWallet::new().identity_hex().await;
+        let server_key = ArcWallet::new().identity_hex().await;
+        let relay = ScriptedTransport::new();
+
+        let client = crate::MessageBoxClient::new(
+            HOST.to_string(),
+            wallet.clone(),
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_transport(relay.clone());
+
+        // Without skip_encryption: Some(true), batch send must be rejected.
+        let err = client
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "group_inbox".to_string(),
+                    body: "hello".to_string(),
+                    skip_encryption: None,
+                },
+                Some(HOST),
+            )
+            .await
+            .expect_err("batch send requires skip_encryption: Some(true)");
+        assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+
+        // Quote for r1 (delivery 10, recipient 20), quote for r2 (delivery 10, recipient 30),
+        // then ONE batch POST /sendMessage.
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", &server_key)],
+            json!({ "status": "success", "quote": { "deliveryFee": 10, "recipientFee": 20 } }),
+        );
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", &server_key)],
+            json!({ "status": "success", "quote": { "deliveryFee": 10, "recipientFee": 30 } }),
+        );
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "results": [
+                    { "recipient": r1, "messageId": "batch-1" },
+                    { "recipient": r2, "messageId": "batch-2" }
+                ]
+            }),
+        );
+
+        let res = client
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "group_inbox".to_string(),
+                    body: "hello group".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("batch send succeeds");
+
+        assert_eq!(res.sent.len(), 2);
+        assert!(res.blocked.is_empty());
+        assert!(res.failed.is_empty());
+
+        let sent = relay.sent();
+        let posts: Vec<_> = sent
+            .iter()
+            .filter(|r| r.url.ends_with("/sendMessage"))
+            .collect();
+        assert_eq!(posts.len(), 1, "must issue ONE batch POST /sendMessage");
+        let post_json = posts[0].body.as_ref().expect("batch body json");
+        assert_eq!(
+            post_json["message"]["recipients"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            post_json["message"]["messageId"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(post_json["message"]["body"], "hello group");
+        // 1 aggregated delivery fee output (index 0) + 2 recipient fee outputs (indices 1, 2)
+        let pay_outputs = post_json["payment"]["outputs"]
+            .as_array()
+            .expect("batch payment outputs");
+        assert_eq!(pay_outputs.len(), 3);
+        assert_eq!(pay_outputs[0]["outputIndex"], 0);
+        assert_eq!(pay_outputs[1]["outputIndex"], 1);
+        assert_eq!(pay_outputs[2]["outputIndex"], 2);
+    }
+
+    #[tokio::test]
+    async fn list_messages_pagination_follows_has_more_and_enforces_limits() {
+        let relay = ScriptedTransport::new();
+        let client = scripted_client(&relay);
+
+        // Conflicting offset and skip must fail validation before hitting transport.
+        let err = client
+            .list_messages_lite_with_options(
+                "inbox",
+                &ListMessagesOptions {
+                    offset: Some(1),
+                    skip: Some(2),
+                    ..Default::default()
+                },
+                Some(HOST),
+            )
+            .await
+            .expect_err("offset != skip rejected");
+        assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+        assert!(relay.sent().is_empty());
+
+        // Page 1 (hasMore: true, nextOffset: 2) + Page 2 (hasMore: false)
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [
+                    { "messageId": "m1", "body": "a", "sender": "02aa", "created_at": "2026-01-01T00:00:01Z" },
+                    { "messageId": "m2", "body": "b", "sender": "02aa", "created_at": "2026-01-01T00:00:02Z" }
+                ],
+                "hasMore": true,
+                "nextOffset": 2
+            }),
+        );
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [
+                    { "messageId": "m3", "body": "c", "sender": "02aa", "created_at": "2026-01-01T00:00:03Z" }
+                ],
+                "hasMore": false
+            }),
+        );
+
+        let msgs = client
+            .list_messages_lite_with_options("inbox", &ListMessagesOptions::default(), Some(HOST))
+            .await
+            .expect("multi-page list succeeds");
+        assert_eq!(msgs.len(), 3);
+        let sent = relay.sent();
+        assert_eq!(sent.len(), 2);
+        let page2_req = sent[1].body.as_ref().expect("page 2 req");
+        assert_eq!(page2_req["offset"], 2);
+
+        // max_pages cap enforced when hasMore remains true.
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [
+                    { "messageId": "m4", "body": "d", "sender": "02aa", "created_at": "2026-01-01T00:00:04Z" }
+                ],
+                "hasMore": true,
+                "nextOffset": 1
+            }),
+        );
+        let err = client
+            .list_messages_lite_with_options(
+                "inbox",
+                &ListMessagesOptions {
+                    max_pages: Some(1),
+                    ..Default::default()
+                },
+                Some(HOST),
+            )
+            .await
+            .expect_err("max_pages exceeded");
+        assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn list_messages_lite_forwards_originator_to_decrypt() {
+        let sender_wallet = ArcWallet::new();
+        let recipient_wallet = PayingWallet::new();
+        let sender_key = sender_wallet.identity_hex().await;
+        let recipient_key = recipient_wallet.inner.identity_hex().await;
+
+        let ciphertext =
+            crate::encryption::encrypt_body(&sender_wallet, "secret payload", &recipient_key, None)
+                .await
+                .expect("encrypt_body");
+
+        let relay = ScriptedTransport::new();
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [{
+                    "messageId": "enc-1",
+                    "body": ciphertext,
+                    "sender": sender_key,
+                    "created_at": "2026-01-01T00:00:00Z"
+                }]
+            }),
+        );
+
+        let client = crate::MessageBoxClient::new(
+            HOST.to_string(),
+            recipient_wallet.clone(),
+            Some("app.example.com".to_string()),
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_transport(relay);
+
+        let msgs = client
+            .list_messages_lite("inbox", Some(HOST))
+            .await
+            .expect("list_messages_lite");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, "secret payload");
+        assert_eq!(
+            recipient_wallet.decrypt_originators(),
+            vec![Some("app.example.com".to_string())]
+        );
+    }
+
+    /// P0-2: quote parse/transport errors must never be treated as sendable 0-fee recipients,
+    /// and missing delivery-agent keys must fail closed rather than substituting another key.
+    #[tokio::test]
+    async fn batch_send_excludes_errored_quotes_and_requires_valid_host_agent_key() {
+        let r1 = ArcWallet::new().identity_hex().await;
+        let r2 = ArcWallet::new().identity_hex().await;
+        let relay = ScriptedTransport::new();
+        // r1 quote returns malformed JSON -> parse_error; r2 quote returns 200 with deliveryFee=10
+        // but missing x-bsv-auth-identity-key header.
+        relay.push(200, &[], json!({"unexpected": true}));
+        relay.push(
+            200,
+            &[],
+            json!({"status": "success", "quote": {"deliveryFee": 10, "recipientFee": 0}}),
+        );
+        let client = scripted_client(&relay);
+        let res = client
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "inbox".to_string(),
+                    body: "hello".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("returns structured result");
+
+        assert!(res.sent.is_empty(), "neither recipient should be sent");
+        assert_eq!(res.status, "error");
+        // Only the 2 quote GET requests should have been issued (no POST /sendMessage).
+        assert_eq!(relay.sent().len(), 2);
+        assert!(res.failed.iter().any(|f| f.recipient == r1));
+        assert!(res.failed.iter().any(|f| f.recipient == r2));
+    }
+
+    /// P0-6: non-advancing pagination (`hasMore: true` with `nextOffset == offset` or empty page)
+    /// must fail validation rather than looping forever.
+    #[tokio::test]
+    async fn pagination_rejects_non_advancing_offset() {
+        let relay = ScriptedTransport::new();
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [],
+                "hasMore": true,
+                "nextOffset": 0
+            }),
+        );
+        let client = scripted_client(&relay);
+        let err = client
+            .list_messages_lite_with_options("inbox", &ListMessagesOptions::default(), Some(HOST))
+            .await
+            .expect_err("non-advancing offset must fail");
+        assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+        assert_eq!(relay.sent().len(), 1);
+    }
+
+    /// P1-5: multi-host listing must sort newest-first BEFORE applying `options.limit`.
+    #[tokio::test]
+    async fn multi_host_list_sorts_before_truncating_to_limit() {
+        let relay = ScriptedTransport::new();
+        // Host A returns older message first; Host B returns newer message second.
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [{
+                    "messageId": "old-a",
+                    "body": "from a",
+                    "sender": "02aa",
+                    "created_at": "2026-01-01T00:00:01Z"
+                }]
+            }),
+        );
+        relay.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [{
+                    "messageId": "new-b",
+                    "body": "from b",
+                    "sender": "02bb",
+                    "created_at": "2026-01-02T00:00:01Z"
+                }]
+            }),
+        );
+        let client = scripted_client(&relay);
+        let hosts = vec![HOST.to_string(), "https://other.example".to_string()];
+        let opts = ListMessagesOptions {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let msgs = client
+            .list_messages_detailed_on_hosts(&hosts, "inbox", false, &opts)
+            .await
+            .expect("multi-host list");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message.message_id, "new-b");
+    }
+
+    /// P1-6: refusing an ack on a foreign host must not poison `acked_ids`.
+    #[tokio::test]
+    async fn refused_ack_does_not_poison_acked_ids() {
+        let relay = ScriptedTransport::new();
+        let client = pinned_client(relay.clone());
+        let err = client
+            .acknowledge_message(
+                vec!["never-acked".to_string()],
+                Some("https://other.example"),
+            )
+            .await
+            .expect_err("foreign host refused");
+        assert!(matches!(err, MessageBoxError::RelayHostRefused(_)));
+        assert_eq!(
+            crate::client::lock_ids(&client.acked_ids).state("never-acked"),
+            crate::client::AckState::Unacked
+        );
+    }
+
+    /// P1-8: outbound message bodies exceeding MAX_MESSAGE_BODY_BYTES fail before transport.
+    #[tokio::test]
+    async fn oversized_outbound_message_rejected_before_transport() {
+        let relay = ScriptedTransport::new();
+        let client = scripted_client(&relay);
+        let huge = "a".repeat(super::MAX_MESSAGE_BODY_BYTES + 1);
+        let err = client
+            .send_message_to_host(HOST, RECIPIENT, "inbox", &huge, true, false, None, None)
+            .await
+            .expect_err("oversized body rejected");
+        assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+        assert!(relay.sent().is_empty());
+    }
+
+    /// P1-1: `reacknowledge_batch_on_host` bisects batches when the relay returns
+    /// `400 ERR_INVALID_ACKNOWLEDGMENT`, isolating a single stale/unknown ID so
+    /// healthy sibling IDs are still acknowledged cleanly.
+    #[tokio::test]
+    async fn reacknowledge_batch_bisects_single_stale_id_without_poisoning_siblings() {
+        use crate::transport::{HttpTransport, RelayResponse};
+        use async_trait::async_trait;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct StaleRejectTransport {
+            acked: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl HttpTransport for StaleRejectTransport {
+            async fn fetch(
+                &self,
+                _url: &str,
+                _method: &str,
+                body: Option<Vec<u8>>,
+                _headers: Option<HashMap<String, String>>,
+            ) -> Result<RelayResponse, MessageBoxError> {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&body.unwrap_or_default()).expect("json body");
+                let ids: Vec<String> = parsed["messageIds"]
+                    .as_array()
+                    .expect("messageIds")
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if ids.iter().any(|id| id == "stale-id") {
+                    return Ok(RelayResponse {
+                        status: 400,
+                        headers: HashMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "status": "error",
+                            "code": "ERR_INVALID_ACKNOWLEDGMENT",
+                            "description": "unknown id"
+                        }))
+                        .unwrap(),
+                        server_identity_key: Some(
+                            crate::transport::scripted::RELAY_KEY.to_string(),
+                        ),
+                    });
+                }
+                self.acked.lock().unwrap().extend(ids);
+                Ok(RelayResponse {
+                    status: 200,
+                    headers: HashMap::new(),
+                    body: serde_json::to_vec(&json!({"status": "success"})).unwrap(),
+                    server_identity_key: Some(crate::transport::scripted::RELAY_KEY.to_string()),
+                })
+            }
+        }
+
+        let transport = Arc::new(StaleRejectTransport {
+            acked: Mutex::new(Vec::new()),
+        });
+        let client = crate::MessageBoxClient::new(
+            HOST.to_string(),
+            ArcWallet::new(),
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_transport(transport.clone());
+
+        let ids = vec![
+            "good-1".to_string(),
+            "stale-id".to_string(),
+            "good-2".to_string(),
+            "good-3".to_string(),
+        ];
+        super::reacknowledge_batch_on_host(&client.http, HOST, &ids).await;
+
+        let mut acked = transport.acked.lock().unwrap().clone();
+        acked.sort();
+        assert_eq!(acked, vec!["good-1", "good-2", "good-3"]);
+    }
+
+    /// P1-8: quote transport/status errors land in `failed` (never `blocked`),
+    /// `recipientFee < 0` lands in `blocked` (never duplicated in `failed`),
+    /// partial server `results` mark omitted recipients as `failed`, and
+    /// conflicting `x-bsv-auth-identity-key` values for the same host fail closed.
+    #[tokio::test]
+    async fn multi_recipient_quote_errors_omitted_results_and_conflicting_agent_keys() {
+        let r1 = ArcWallet::new().identity_hex().await;
+        let r2 = ArcWallet::new().identity_hex().await;
+        let agent_a = "02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let agent_b = "03dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        // 1. One recipient returns HTTP 500 on quote, the other is blocked (recipientFee: -1).
+        let relay1 = ScriptedTransport::new();
+        relay1.push(500, &[], json!({"status":"error","description":"boom"}));
+        relay1.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":-1}}),
+        );
+        let client1 = scripted_client(&relay1);
+        let res1 = client1
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "inbox".to_string(),
+                    body: "hi".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("structured result");
+        assert_eq!(res1.blocked, vec![r2.clone()]);
+        assert_eq!(res1.failed.len(), 1);
+        assert_eq!(res1.failed[0].recipient, r1);
+        assert!(res1.sent.is_empty());
+
+        // 2. Both recipients are sendable (0 fee), but server omits r2 from `results`.
+        let relay2 = ScriptedTransport::new();
+        relay2.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        relay2.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        relay2.push(
+            200,
+            &[],
+            json!({"status":"success","results":[{"recipient":r1,"messageId":"m-1"}]}),
+        );
+        let client2 = scripted_client(&relay2);
+        let res2 = client2
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "inbox".to_string(),
+                    body: "hi".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("partial result");
+        assert_eq!(res2.sent.len(), 1);
+        assert_eq!(res2.sent[0].recipient, r1);
+        assert_eq!(res2.failed.len(), 1);
+        assert_eq!(res2.failed[0].recipient, r2);
+        assert_eq!(res2.status, "partial");
+
+        // 3. Conflicting `x-bsv-auth-identity-key` values for the same host fail closed.
+        let relay3 = ScriptedTransport::new();
+        relay3.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        relay3.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_b)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        let client3 = scripted_client(&relay3);
+        let err3 = client3
+            .get_message_box_quote_multi(&[r1.as_str(), r2.as_str()], "inbox", Some(HOST))
+            .await
+            .expect_err("conflicting agent keys for same host must fail");
+        assert!(
+            matches!(err3, MessageBoxError::RelayIdentityMismatch(_)),
+            "{err3:?}"
+        );
+    }
+
+    /// P1-3: an explicit empty `results: []` array in HTTP 200 `/sendMessage`
+    /// batch response MUST mark every recipient failed (`status == "error"`),
+    /// never fabricate delivery confirmations.
+    #[tokio::test]
+    async fn batch_send_rejects_empty_results_array_as_error() {
+        let r1 = ArcWallet::new().identity_hex().await;
+        let r2 = ArcWallet::new().identity_hex().await;
+        let agent = "02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        let relay = ScriptedTransport::new();
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent)],
+            json!({"quote": {"deliveryFee": 0, "recipientFee": 0}}),
+        );
+        relay.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent)],
+            json!({"quote": {"deliveryFee": 0, "recipientFee": 0}}),
+        );
+        relay.push(200, &[], json!({"status": "success", "results": []}));
+
+        let client = scripted_client(&relay);
+        let res = client
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "inbox".to_string(),
+                    body: "hello".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("returns structured SendListResult");
+
+        assert_eq!(res.status, "error");
+        assert!(
+            res.sent.is_empty(),
+            "empty results array must not fabricate sent entries: {:?}",
+            res.sent
+        );
+        assert_eq!(res.failed.len(), 2);
+        assert!(res.failed.iter().any(|f| f.recipient == r1));
+        assert!(res.failed.iter().any(|f| f.recipient == r2));
     }
 }

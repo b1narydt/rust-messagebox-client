@@ -1138,55 +1138,82 @@ where
         where
             A: serde::de::MapAccess<'de>,
         {
+            const INVALID_KEYS: &str =
+                "transaction object keys must form dense canonical 0..N indices";
+
             let hint = map
                 .size_hint()
                 .unwrap_or(0)
                 .min(MAX_PAYMENT_TRANSACTION_BYTES)
                 .min(64 * 1024);
-            let mut entries: Vec<(usize, u8)> = Vec::with_capacity(hint);
+            let mut out: Vec<u8> = Vec::with_capacity(hint);
+            // Fast path: JSON objects emitted by JS Uint8Array serialization
+            // arrive in ascending 0..N order, so we push straight into `out`
+            // with 1 B/byte overhead instead of 16 B/byte. Only out-of-order
+            // maps allocate the compact `(u32, u8)` fallback vector.
+            let mut fallback: Option<Vec<(u32, u8)>> = None;
             let mut max_idx: usize = 0;
 
             while let Some((key, StrictJsonByte(byte))) =
                 map.next_entry::<std::borrow::Cow<'de, str>, StrictJsonByte>()?
             {
-                if entries.len() >= MAX_PAYMENT_TRANSACTION_BYTES {
+                let seen_count = out.len() + fallback.as_ref().map_or(0, Vec::len);
+                if seen_count >= MAX_PAYMENT_TRANSACTION_BYTES {
                     return Err(DeError::custom(
                         "payment transaction object must be non-empty and within 64 MiB",
                     ));
                 }
-                let idx = parse_canonical_dense_index(key.as_ref()).ok_or_else(|| {
-                    DeError::custom(
-                        "transaction object keys must form dense canonical 0..N indices",
-                    )
-                })?;
+                let idx = parse_canonical_dense_index(key.as_ref())
+                    .ok_or_else(|| DeError::custom(INVALID_KEYS))?;
                 if idx >= MAX_PAYMENT_TRANSACTION_BYTES {
-                    return Err(DeError::custom(
-                        "transaction object keys must form dense canonical 0..N indices",
-                    ));
+                    return Err(DeError::custom(INVALID_KEYS));
                 }
                 if idx > max_idx {
                     max_idx = idx;
                 }
-                entries.push((idx, byte));
-            }
 
-            let len = entries.len();
-            if len == 0 || max_idx.checked_add(1) != Some(len) {
-                return Err(DeError::custom(
-                    "transaction object keys must form dense canonical 0..N indices",
-                ));
-            }
-
-            let mut out = vec![0u8; len];
-            let mut seen = vec![false; len];
-            for (idx, byte) in entries {
-                if seen[idx] {
-                    return Err(DeError::custom(
-                        "transaction object keys must form dense canonical 0..N indices",
-                    ));
+                if let Some(ref mut entries) = fallback {
+                    if idx < out.len() {
+                        // Duplicate of an index already placed in the ordered prefix.
+                        return Err(DeError::custom(INVALID_KEYS));
+                    }
+                    entries.push((idx as u32, byte));
+                } else if idx == out.len() {
+                    out.push(byte);
+                } else if idx < out.len() {
+                    // Duplicate of an index already placed in the ordered prefix.
+                    return Err(DeError::custom(INVALID_KEYS));
+                } else {
+                    fallback = Some(vec![(idx as u32, byte)]);
                 }
+            }
+
+            let Some(entries) = fallback else {
+                if out.is_empty() {
+                    return Err(DeError::custom(INVALID_KEYS));
+                }
+                return Ok(out);
+            };
+
+            let prefix_len = out.len();
+            let len = prefix_len + entries.len();
+            if len == 0 || max_idx.checked_add(1) != Some(len) {
+                return Err(DeError::custom(INVALID_KEYS));
+            }
+
+            let suffix_len = len - prefix_len;
+            out.resize(len, 0u8);
+            let mut seen_bits = vec![0u64; suffix_len.div_ceil(64)];
+            for (raw_idx, byte) in entries {
+                let idx = raw_idx as usize;
+                let rel = idx - prefix_len;
+                let word = &mut seen_bits[rel / 64];
+                let mask = 1u64 << (rel % 64);
+                if (*word & mask) != 0 {
+                    return Err(DeError::custom(INVALID_KEYS));
+                }
+                *word |= mask;
                 out[idx] = byte;
-                seen[idx] = true;
             }
             Ok(out)
         }

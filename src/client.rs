@@ -1,20 +1,23 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bsv::auth::clients::auth_fetch::AuthFetch;
 use bsv::remittance::types::PeerMessage;
-use bsv::services::overlay_tools::{LookupResolver, Network};
+use bsv::services::overlay_tools::{LookupResolver, Network, TopicBroadcaster};
 use bsv::wallet::interfaces::{GetPublicKeyArgs, WalletInterface};
-use tokio::sync::{Mutex, OnceCell};
-// `Mutex` guards WebSocket state and the subscription registry; `joined_rooms`
-// uses `std::sync::Mutex` so `get_joined_rooms()` is panic-free inside Tokio.
+use tokio::sync::{mpsc, Mutex, Notify, OnceCell};
+// `ws_state` and `ws_dial_lock` use async `Mutex` (only `ws_dial_lock` is held
+// across network `.await`); `subscriptions`, `joined_rooms`, `poll_tasks`,
+// `live_request_tasks`, and callback slots use `std::sync::Mutex` so
+// `get_joined_rooms()`, `SubscriptionHandle::drop`, `on_join_failed`, and
+// `MessageBoxClient::drop` are synchronous, deterministic, and panic-free.
 // HTTP needs no lock: the transport is concurrency-safe (`&self`).
 
 use crate::delivery::DeliveryMode;
 use crate::error::MessageBoxError;
-use crate::host_resolution::{build_lookup_resolver, HostResolutionCache};
+use crate::host_resolution::{build_lookup_resolver, build_topic_broadcaster, HostResolutionCache};
 use crate::pinned_wallet::{OriginPinnedFetch, PinnedFetch, PinnedWallet};
 use crate::transport::{RelayHttp, RelayResponse};
 use crate::types::{
@@ -26,17 +29,81 @@ use crate::websocket::{CertificateProvider, JoinFailedCallback, SubscriptionCall
 /// Callback invoked whenever the live WebSocket connection state changes.
 pub type LiveStatusCallback = Arc<dyn Fn(LiveStatus) + Send + Sync>;
 
+/// Shared interior-mutable callback slots so `disconnect_web_socket()`,
+/// `clear_callbacks()`, and `Drop` can break `Arc<MessageBoxClient>` cycles.
+type SharedLiveStatusCallback = Arc<std::sync::Mutex<Option<LiveStatusCallback>>>;
+type SharedCertificateProvider = Arc<std::sync::Mutex<Option<CertificateProvider>>>;
+
+/// Registry of active room subscriptions: `room_id -> [(sub_id, callback)]`.
+type SubscriptionRegistry = HashMap<String, Vec<(u64, SubscriptionCallback)>>;
+/// Spawned HTTP poll backstop task handles deduplicated per `(host, room_id)`.
+type PollTaskMap = HashMap<(String, String), tokio::task::JoinHandle<()>>;
+/// Live payment-request verification tasks keyed by `room_id`.
+type LiveRequestTaskMap = HashMap<String, Vec<tokio::task::JoinHandle<()>>>;
+
 /// Backoff bounds for the proactive reconnect supervisor.
 const RECONNECT_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 const RECONNECT_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Hysteretic capacity floor below which maps/sets/vecs are not shrunk.
+const SHRINK_MIN_CAPACITY: usize = 64;
+
+/// Shrink a `HashMap`'s bucket table when it has grown well beyond its live
+/// entry count (or is completely empty above the floor). Uses 4× -> 2×
+/// hysteresis to prevent thrashing under steady load.
+pub(crate) fn shrink_map_if_oversized<K: Eq + std::hash::Hash, V, S: BuildHasher>(
+    map: &mut HashMap<K, V, S>,
+) {
+    let cap = map.capacity();
+    if cap <= SHRINK_MIN_CAPACITY {
+        return;
+    }
+    let len = map.len();
+    if len == 0 {
+        map.shrink_to(0);
+    } else if cap > len.saturating_mul(4) {
+        map.shrink_to(len.saturating_mul(2).max(SHRINK_MIN_CAPACITY));
+    }
+}
+
+/// Hysteretic shrink helper for `HashSet`.
+pub(crate) fn shrink_set_if_oversized<T: Eq + std::hash::Hash, S: BuildHasher>(
+    set: &mut HashSet<T, S>,
+) {
+    let cap = set.capacity();
+    if cap <= SHRINK_MIN_CAPACITY {
+        return;
+    }
+    let len = set.len();
+    if len == 0 {
+        set.shrink_to(0);
+    } else if cap > len.saturating_mul(4) {
+        set.shrink_to(len.saturating_mul(2).max(SHRINK_MIN_CAPACITY));
+    }
+}
+
+/// Hysteretic shrink helper for `Vec`.
+pub(crate) fn shrink_vec_if_oversized<T>(vec: &mut Vec<T>) {
+    let cap = vec.capacity();
+    if cap <= SHRINK_MIN_CAPACITY {
+        return;
+    }
+    let len = vec.len();
+    if len == 0 {
+        vec.shrink_to(0);
+    } else if cap > len.saturating_mul(4) {
+        vec.shrink_to(len.saturating_mul(2).max(SHRINK_MIN_CAPACITY));
+    }
+}
+
 fn emit_live_status(
-    cb: &Option<LiveStatusCallback>,
+    cb: &SharedLiveStatusCallback,
     state: LiveConnectionState,
     joined_rooms: &Arc<std::sync::Mutex<HashSet<String>>>,
     reason: Option<String>,
 ) {
-    if let Some(ref f) = cb {
+    let callback = lock_ids(cb).clone();
+    if let Some(f) = callback {
         let mut rooms: Vec<String> = if state == LiveConnectionState::Live {
             lock_ids(joined_rooms).iter().cloned().collect()
         } else {
@@ -53,6 +120,276 @@ fn emit_live_status(
     }
 }
 
+/// Bounded, deduplicated, batched worker for re-acknowledging repeated copies
+/// of already-acknowledged message IDs (F-04).
+///
+/// Replaces unbounded per-delivery `tokio::spawn(reacknowledge_on_host(...))`
+/// calls with at most one lazily-spawned background worker per client, bounded
+/// queue backpressure, per-`(host, message_id)` deduplication, and clean abort
+/// on `disconnect_web_socket()` and `Drop`.
+const REACK_QUEUE_CAPACITY: usize = 256;
+const REACK_BATCH_MAX: usize = 64;
+
+#[derive(Default)]
+struct ReackState {
+    tx: Option<mpsc::Sender<(String, String)>>,
+    queued: HashSet<(String, String)>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+pub(crate) struct ReackQueue {
+    http: RelayHttp,
+    acked_ids: Arc<std::sync::Mutex<AckLedger>>,
+    state: std::sync::Mutex<ReackState>,
+}
+
+impl ReackQueue {
+    fn new(http: RelayHttp, acked_ids: Arc<std::sync::Mutex<AckLedger>>) -> Arc<Self> {
+        Arc::new(Self {
+            http,
+            acked_ids,
+            state: std::sync::Mutex::new(ReackState::default()),
+        })
+    }
+
+    pub(crate) fn enqueue(self: &Arc<Self>, host: String, message_id: String) {
+        let key = (host.clone(), message_id.clone());
+        let mut state = lock_ids(&self.state);
+        if state.queued.contains(&key) {
+            return;
+        }
+        let needs_worker = state.tx.is_none()
+            || state
+                .worker
+                .as_ref()
+                .is_none_or(tokio::task::JoinHandle::is_finished);
+        if needs_worker {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel::<(String, String)>(REACK_QUEUE_CAPACITY);
+            let queue = Arc::clone(self);
+            let handle = runtime.spawn(async move {
+                queue.run_worker(rx).await;
+            });
+            state.tx = Some(tx);
+            state.worker = Some(handle);
+        }
+        let Some(tx) = state.tx.as_ref() else {
+            return;
+        };
+        match tx.try_send((host, message_id)) {
+            Ok(()) => {
+                state.queued.insert(key);
+            }
+            Err(mpsc::error::TrySendError::Full((_, id))) => {
+                tracing::warn!(
+                    message_id = %id,
+                    capacity = REACK_QUEUE_CAPACITY,
+                    "re-acknowledgment queue full; dropping duplicate re-ack (poll backstop will retry if needed)"
+                );
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                state.tx = None;
+                state.worker = None;
+            }
+        }
+    }
+
+    async fn run_worker(self: Arc<Self>, mut rx: mpsc::Receiver<(String, String)>) {
+        while let Some((first_host, first_id)) = rx.recv().await {
+            let mut batches: HashMap<String, Vec<String>> = HashMap::new();
+            batches.entry(first_host).or_default().push(first_id);
+            let mut total = 1usize;
+            while total < REACK_BATCH_MAX {
+                match rx.try_recv() {
+                    Ok((host, id)) => {
+                        batches.entry(host).or_default().push(id);
+                        total += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            {
+                let mut state = lock_ids(&self.state);
+                for (host, ids) in &batches {
+                    for id in ids {
+                        state.queued.remove(&(host.clone(), id.clone()));
+                    }
+                }
+                shrink_set_if_oversized(&mut state.queued);
+            }
+
+            for (host, ids) in batches {
+                // Hold these IDs in `AckLedger::in_flight` while the batch HTTP
+                // call runs so further repeats arriving mid-flight are dropped
+                // rather than re-queued.
+                let _in_flight = AckInFlight::begin(&self.acked_ids, &ids);
+                crate::http_ops::reacknowledge_batch_on_host(&self.http, &host, &ids).await;
+            }
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut state = lock_ids(&self.state);
+        state.tx = None;
+        if let Some(handle) = state.worker.take() {
+            handle.abort();
+        }
+        state.queued.clear();
+        state.queued.shrink_to(0);
+    }
+}
+
+/// RAII handle representing one live message subscription registered via
+/// [`MessageBoxClient::listen_for_live_messages_scoped`],
+/// [`MessageBoxClient::listen_for_live_messages_typed_scoped`], or
+/// [`MessageBoxClient::subscribe_live_messages`].
+///
+/// Dropping the handle unregisters ONLY this listener's callback (releasing any
+/// captured state immediately). If it was the last listener on the room, its
+/// HTTP poll backstop and live payment-request tasks are aborted and a
+/// best-effort server `leaveRoom` is emitted; if it was the last listener on
+/// the client, the reconnect supervisor is woken to exit cleanly.
+///
+/// Call [`detach`](Self::detach) to keep the subscription alive until
+/// [`MessageBoxClient::leave_room`], [`MessageBoxClient::disconnect_web_socket`],
+/// or client drop.
+#[must_use = "dropping a SubscriptionHandle unsubscribes the listener; call .detach() to keep it alive"]
+pub struct SubscriptionHandle {
+    room_id: String,
+    sub_id: u64,
+    detached: bool,
+    subscriptions: Arc<std::sync::Mutex<SubscriptionRegistry>>,
+    joined_rooms: Arc<std::sync::Mutex<HashSet<String>>>,
+    poll_tasks: Arc<std::sync::Mutex<PollTaskMap>>,
+    live_request_tasks: Arc<std::sync::Mutex<LiveRequestTaskMap>>,
+    ws_state: Arc<Mutex<Option<Arc<crate::websocket::MessageBoxWebSocket>>>>,
+    reconnect_notify: Arc<Notify>,
+}
+
+impl SubscriptionHandle {
+    /// Keep the subscription active after this handle is dropped (until
+    /// `leave_room`, `disconnect_web_socket`, or `MessageBoxClient::drop`).
+    pub fn detach(mut self) {
+        self.detached = true;
+    }
+
+    /// Synchronously unregister this listener now (identical to dropping the
+    /// handle).
+    pub fn unsubscribe(mut self) {
+        self.teardown_sync(true);
+        self.detached = true;
+    }
+
+    /// Unregister this listener and, if it was the last subscriber on the room,
+    /// await the server-side `leaveRoom` emit on the active WebSocket.
+    pub async fn unsubscribe_async(mut self) -> Result<(), MessageBoxError> {
+        let room_became_empty = self.teardown_sync(false);
+        self.detached = true;
+        if room_became_empty {
+            let ws = self.ws_state.lock().await.clone();
+            if let Some(ws) = ws {
+                if !lock_ids(&self.subscriptions).contains_key(&self.room_id) {
+                    ws.leave_room(&self.room_id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn teardown_sync(&mut self, spawn_remote_leave: bool) -> bool {
+        let event_key = format!("sendMessage-{}", self.room_id);
+        let (room_became_empty, all_empty) = {
+            let mut subs = lock_ids(&self.subscriptions);
+            let mut room_empty = false;
+            if let Some(list) = subs.get_mut(&self.room_id) {
+                list.retain(|(id, _)| *id != self.sub_id);
+                if list.is_empty() {
+                    subs.remove(&self.room_id);
+                    shrink_map_if_oversized(&mut subs);
+                    room_empty = true;
+                } else {
+                    shrink_vec_if_oversized(list);
+                }
+            }
+            (room_empty, subs.is_empty())
+        };
+
+        let active_ws = self.ws_state.try_lock().ok().and_then(|g| g.clone());
+        if let Some(ref ws) = active_ws {
+            ws.unsubscribe_by_id(&event_key, self.sub_id);
+        }
+
+        if room_became_empty {
+            {
+                let mut rooms = lock_ids(&self.joined_rooms);
+                rooms.remove(&self.room_id);
+                shrink_set_if_oversized(&mut rooms);
+            }
+            abort_room_tasks(&self.poll_tasks, &self.live_request_tasks, &self.room_id);
+            if spawn_remote_leave {
+                if let Some(ws) = active_ws {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        let room_id = self.room_id.clone();
+                        let subscriptions = self.subscriptions.clone();
+                        runtime.spawn(async move {
+                            if !lock_ids(&subscriptions).contains_key(&room_id) {
+                                let _ = ws.leave_room(&room_id).await;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        if all_empty {
+            self.reconnect_notify.notify_one();
+        }
+
+        room_became_empty
+    }
+}
+
+impl Drop for SubscriptionHandle {
+    fn drop(&mut self) {
+        if !self.detached {
+            self.teardown_sync(true);
+        }
+    }
+}
+
+/// Abort and remove all HTTP poll backstop tasks and live payment-request
+/// tasks associated with `room_id`, shrinking oversized maps afterward.
+fn abort_room_tasks(
+    poll_tasks: &Arc<std::sync::Mutex<PollTaskMap>>,
+    live_request_tasks: &Arc<std::sync::Mutex<LiveRequestTaskMap>>,
+    room_id: &str,
+) {
+    {
+        let mut tasks = lock_ids(poll_tasks);
+        tasks.retain(|(_, key_room), handle| {
+            if key_room == room_id {
+                handle.abort();
+                false
+            } else {
+                true
+            }
+        });
+        shrink_map_if_oversized(&mut tasks);
+    }
+    {
+        let mut req_tasks = lock_ids(live_request_tasks);
+        if let Some(handles) = req_tasks.remove(room_id) {
+            for handle in handles {
+                handle.abort();
+            }
+        }
+        shrink_map_if_oversized(&mut req_tasks);
+    }
+}
+
 /// Everything needed to open the client's WebSocket. The reconnect
 /// supervisor owns one, so it dials exactly as the first connect did.
 struct WsDial<W> {
@@ -60,9 +397,10 @@ struct WsDial<W> {
     identity_key: String,
     expected_relay_key: Option<String>,
     http: RelayHttp,
-    certificate_provider: Option<CertificateProvider>,
+    certificate_provider: SharedCertificateProvider,
     socket_options: Option<SocketOptions>,
     on_join_failed: Option<JoinFailedCallback>,
+    on_disconnect: Arc<Notify>,
     wallet: W,
     originator: Option<String>,
 }
@@ -87,10 +425,9 @@ where
             .clone()
             .or_else(|| self.http.expected_key_for_url(&self.url));
         let wallet = PinnedWallet::new(self.wallet.clone(), effective_pin);
-        let guarded_provider = self
-            .certificate_provider
-            .as_ref()
-            .map(|p| wallet.guard_provider(p.clone()));
+        let guarded_provider = lock_ids(&self.certificate_provider)
+            .clone()
+            .map(|p| wallet.guard_provider(p));
         let opened = MessageBoxWebSocket::open(
             &self.url,
             &self.identity_key,
@@ -99,6 +436,7 @@ where
             guarded_provider,
             self.socket_options.clone(),
             self.on_join_failed.clone(),
+            Some(self.on_disconnect.clone()),
         )
         .await;
         let ws = match opened {
@@ -130,12 +468,18 @@ where
 /// it holds the lock uses that socket. `reconnect_active` is checked before
 /// dialing and again before installing the dialed socket so a concurrent
 /// `disconnect_web_socket()` never leaves a zombie connection behind.
+///
+/// Race safety vs `leave_room` / `SubscriptionHandle::drop` (F-05):
+/// each replayed room is re-verified against `subscriptions` before and after
+/// `ws.join_room`, and the final callback sync + `ws_state` swap happens while
+/// holding `ws_state` and `subscriptions` together (no `.await` inside) so a
+/// room removed during reconnect is never resurrected.
 #[allow(clippy::too_many_arguments)]
 async fn reconnect_ws<W>(
     ws_state: &Arc<Mutex<Option<Arc<crate::websocket::MessageBoxWebSocket>>>>,
-    subscriptions: &Arc<Mutex<HashMap<String, Vec<SubscriptionCallback>>>>,
+    subscriptions: &Arc<std::sync::Mutex<SubscriptionRegistry>>,
     joined_rooms: &Arc<std::sync::Mutex<HashSet<String>>>,
-    on_live_status: &Option<LiveStatusCallback>,
+    on_live_status: &SharedLiveStatusCallback,
     connections: &AtomicU64,
     dial_lock: &Mutex<()>,
     reconnect_active: &AtomicBool,
@@ -189,23 +533,34 @@ where
         return Err(MessageBoxError::WebSocket("disconnected".to_string()));
     }
 
-    // Snapshot active subscriptions and drop the mutex BEFORE awaiting any
-    // network `join_room` calls so concurrent subscribe/leave_room calls are
-    // never blocked behind a slow relay.
-    let sub_snapshot: Vec<(String, Vec<SubscriptionCallback>)> = {
-        let subs = subscriptions.lock().await;
-        subs.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    // Snapshot active room IDs and drop the mutex BEFORE awaiting network
+    // `join_room` calls so concurrent subscribe/leave_room calls are never
+    // blocked behind a slow relay.
+    let sub_rooms: Vec<String> = {
+        let subs = lock_ids(subscriptions);
+        subs.keys().cloned().collect()
     };
-    for (room_id, callbacks) in sub_snapshot {
-        let event_key = format!("sendMessage-{room_id}");
+    let mut joined_on_ws: HashSet<String> = HashSet::with_capacity(sub_rooms.len());
+    for room_id in sub_rooms {
+        if !reconnect_active.load(Ordering::Acquire) {
+            let _ = ws.close("disconnected during replay").await;
+            return Err(MessageBoxError::WebSocket("disconnected".to_string()));
+        }
+        if !lock_ids(subscriptions).contains_key(&room_id) {
+            continue;
+        }
         if let Err(e) = ws.join_room(&room_id).await {
             tracing::warn!(room_id, error = %e, "joinRoom replay failed on reconnect");
-        } else {
-            for callback in callbacks {
-                ws.subscribe(event_key.clone(), callback).await;
-            }
-            tracing::info!(room_id, "replayed subscriptions on reconnected socket");
+            continue;
         }
+        // Re-check immediately after the network emit: if leave_room or
+        // SubscriptionHandle::drop removed this room while join_room was in
+        // flight, undo the join rather than resurrecting it.
+        if !lock_ids(subscriptions).contains_key(&room_id) {
+            let _ = ws.leave_room(&room_id).await;
+            continue;
+        }
+        joined_on_ws.insert(room_id);
     }
 
     if !reconnect_active.load(Ordering::Acquire) {
@@ -213,10 +568,41 @@ where
         return Err(MessageBoxError::WebSocket("disconnected".to_string()));
     }
 
+    // Atomically sync the latest callbacks onto `ws` and install `ws` into
+    // `ws_state`. Strict lock order: `ws_state` -> `subscriptions` (never
+    // reversed, no `.await` while held). Any room removed right before this
+    // critical section is stripped of callbacks immediately and left right
+    // after releasing the locks.
+    let (replaced, stale_rooms) = {
+        let mut ws_guard = ws_state.lock().await;
+        let subs = lock_ids(subscriptions);
+        let mut stale_rooms = Vec::new();
+        for room_id in &joined_on_ws {
+            let event_key = format!("sendMessage-{room_id}");
+            match subs.get(room_id) {
+                Some(callbacks) if !callbacks.is_empty() => {
+                    ws.replace_room_subscriptions(event_key, callbacks.clone());
+                    tracing::info!(room_id, "replayed subscriptions on reconnected socket");
+                }
+                _ => {
+                    ws.remove_room_subscriptions(&event_key);
+                    stale_rooms.push(room_id.clone());
+                }
+            }
+        }
+        let replaced = ws_guard.replace(ws.clone());
+        (replaced, stale_rooms)
+    };
+
+    for room_id in stale_rooms {
+        if !lock_ids(subscriptions).contains_key(&room_id) {
+            let _ = ws.leave_room(&room_id).await;
+        }
+    }
+
     // No answer reaches a send still waiting on the replaced socket, so it
     // fails now and takes its HTTP fallback instead of waiting out its ack
     // timeout. Drop the ws_state lock before closing the old socket.
-    let replaced = ws_state.lock().await.replace(ws);
     if let Some(old) = replaced {
         if let Err(e) = old
             .close("the socket was replaced before the relay answered")
@@ -234,8 +620,6 @@ where
     );
     Ok(())
 }
-
-type PollTaskMap = HashMap<(String, String), tokio::task::JoinHandle<()>>;
 
 /// Authenticated HTTP client for the MessageBox protocol.
 ///
@@ -267,18 +651,26 @@ pub struct MessageBoxClient<W: WalletInterface + Clone + 'static> {
     expected_relay_key: Option<String>,
     /// Answers the relay's certificate request on the WebSocket handshake,
     /// set by [`with_certificate_provider`](Self::with_certificate_provider).
-    certificate_provider: Option<CertificateProvider>,
+    /// Stored behind an interior-mutable slot so `disconnect_web_socket()`,
+    /// `clear_callbacks()`, and `Drop` can break `Arc<MessageBoxClient>` cycles.
+    certificate_provider: SharedCertificateProvider,
     /// Optional validated options forwarded to the underlying `AuthSocketClient`.
     socket_options: Option<SocketOptions>,
     /// Optional callback invoked when the live socket connection state changes.
-    on_live_status: Option<LiveStatusCallback>,
+    /// Stored behind an interior-mutable slot so `disconnect_web_socket()`,
+    /// `clear_callbacks()`, and `Drop` can break `Arc<MessageBoxClient>` cycles.
+    on_live_status: SharedLiveStatusCallback,
     /// Ensures assert_initialized runs the init path at most once.
     pub(crate) init_once: OnceCell<()>,
     /// Network preset for overlay tools (LookupResolver, TopicBroadcaster).
     /// Defaults to Mainnet; pass Network::Local for localhost integration tests.
     pub(crate) network: Network,
-    /// Shared overlay LookupResolver reused across host-resolution queries.
-    pub(crate) lookup_resolver: LookupResolver,
+    /// Lazily initialized overlay `LookupResolver` (zero `reqwest::Client` pool
+    /// allocated for pinned or override-host-only clients).
+    lookup_resolver: OnceLock<LookupResolver>,
+    /// Lazily initialized overlay `TopicBroadcaster` reused across `anoint_host`
+    /// and `revoke_host_advertisement` calls.
+    topic_broadcaster: OnceCell<TopicBroadcaster>,
     /// Bounded TTL + singleflight cache for recipient overlay host resolution.
     pub(crate) host_cache: HostResolutionCache,
     /// WebSocket connection state (None until first live message call).
@@ -292,6 +684,8 @@ pub struct MessageBoxClient<W: WalletInterface + Clone + 'static> {
     /// True while WebSocket connections/reconnects are permitted; flipped false
     /// on `disconnect_web_socket` and `Drop`.
     reconnect_active: Arc<AtomicBool>,
+    /// Event-driven wakeup for the proactive reconnect supervisor (replaces 1 Hz polling).
+    reconnect_notify: Arc<Notify>,
     /// Handle for the background reconnect supervisor task, aborted on
     /// `disconnect_web_socket` and `Drop`.
     reconnect_supervisor: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -306,17 +700,23 @@ pub struct MessageBoxClient<W: WalletInterface + Clone + 'static> {
     /// Uses `std::sync::Mutex` (never held across `.await`) so `get_joined_rooms()`
     /// is safe to call from both sync and async Tokio contexts without panicking.
     joined_rooms: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// Registry of active subscriptions: room_id → list of callbacks. Survives reconnects.
-    /// Entries are added by listen_for_live_messages and removed by leave_room / disconnect.
-    /// On WS reconnect, ensure_ws_connected replays joinRoom + re-subscribes
-    /// each entry on the fresh socket.
-    subscriptions: Arc<Mutex<HashMap<String, Vec<SubscriptionCallback>>>>,
+    /// Monotonic subscription ID allocator for per-listener unsubscribe handles.
+    next_subscription_id: AtomicU64,
+    /// Registry of active subscriptions: `room_id -> [(sub_id, callback)]`. Survives reconnects.
+    /// Entries are added by `listen_for_live_messages*` and removed by
+    /// `SubscriptionHandle::drop`, `leave_room`, `joinFailed`, `disconnect_web_socket`, or `Drop`.
+    /// On WS reconnect, `reconnect_ws` replays `joinRoom` + re-subscribes each entry.
+    subscriptions: Arc<std::sync::Mutex<SubscriptionRegistry>>,
     /// Spawned HTTP poll backstop task handles deduplicated per `(host, room_id)`,
-    /// aborted on `leave_room`, `disconnect_web_socket`, and `Drop`.
+    /// aborted on `leave_room`, `SubscriptionHandle::drop`, `joinFailed`,
+    /// `disconnect_web_socket`, and `Drop`.
     poll_tasks: Arc<std::sync::Mutex<PollTaskMap>>,
-    /// Background tasks spawned by `listen_for_live_payment_requests*`, aborted
-    /// on `disconnect_web_socket` and `Drop`.
-    live_request_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Background tasks spawned by `listen_for_live_payment_requests*` keyed by `room_id`,
+    /// aborted on `leave_room`, `SubscriptionHandle::drop`, `joinFailed`,
+    /// `disconnect_web_socket`, and `Drop`.
+    live_request_tasks: Arc<std::sync::Mutex<LiveRequestTaskMap>>,
+    /// Bounded, deduplicated worker for re-acknowledging duplicate acknowledged IDs.
+    reack: Arc<ReackQueue>,
     /// The ids `acknowledge_message` is acknowledging now, and the last
     /// [`ACKED_IDS`] it has acknowledged. A subscription drops a copy of the
     /// first and acknowledges a copy of the second instead of delivering it.
@@ -330,20 +730,51 @@ pub struct MessageBoxClient<W: WalletInterface + Clone + 'static> {
 impl<W: WalletInterface + Clone + 'static> Drop for MessageBoxClient<W> {
     fn drop(&mut self) {
         self.reconnect_active.store(false, Ordering::Release);
+        self.reconnect_notify.notify_waiters();
         if let Some(handle) = lock_ids(&self.reconnect_supervisor).take() {
             handle.abort();
         }
-        for (_, handle) in lock_ids(&self.poll_tasks).drain() {
-            handle.abort();
+        self.reack.stop();
+        {
+            let mut tasks = lock_ids(&self.poll_tasks);
+            for (_, handle) in tasks.drain() {
+                handle.abort();
+            }
+            tasks.shrink_to(0);
         }
-        for handle in lock_ids(&self.live_request_tasks).drain(..) {
-            handle.abort();
+        {
+            let mut req_tasks = lock_ids(&self.live_request_tasks);
+            for (_, handles) in req_tasks.drain() {
+                for handle in handles {
+                    handle.abort();
+                }
+            }
+            req_tasks.shrink_to(0);
+        }
+        *lock_ids(&self.on_live_status) = None;
+        *lock_ids(&self.certificate_provider) = None;
+        {
+            let mut rooms = lock_ids(&self.joined_rooms);
+            rooms.clear();
+            rooms.shrink_to(0);
+        }
+        {
+            let mut subs = lock_ids(&self.subscriptions);
+            subs.clear();
+            subs.shrink_to(0);
+        }
+        if let Ok(mut guard) = self.ws_state.try_lock() {
+            if let Some(ws) = guard.take() {
+                ws.teardown_nonblocking();
+            }
         }
     }
 }
 
 /// How many acknowledged ids a client remembers.
 const ACKED_IDS: usize = 10_000;
+/// Default per-listener deduplication window for live subscriptions.
+const DEFAULT_LISTENER_DEDUP_IDS: usize = 2_048;
 
 impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// Construct a new `MessageBoxClient`, validating and normalizing `host`.
@@ -388,14 +819,17 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         originator: Option<String>,
         network: Network,
     ) -> Self {
-        let http = RelayHttp::new(Arc::new(AuthFetch::new(wallet.clone())), None);
+        let (explicit_pins, tofu_pins) = RelayHttp::new_pin_stores(&host);
+        let primary_origin = crate::transport::url_origin(&host);
         let origin_fetch = Arc::new(OriginPinnedFetch::new(
             wallet.clone(),
-            http.explicit_pins(),
-            http.tofu_pins(),
+            Some(primary_origin),
+            explicit_pins.clone(),
+            tofu_pins.clone(),
         ));
-        let http = http.with_transport(origin_fetch);
-        let lookup_resolver = build_lookup_resolver(&network);
+        let http = RelayHttp::with_shared_pins(origin_fetch, None, explicit_pins, tofu_pins);
+        let acked_ids = Arc::new(std::sync::Mutex::new(AckLedger::new(ACKED_IDS)));
+        let reack = ReackQueue::new(http.clone(), acked_ids.clone());
         MessageBoxClient {
             host,
             http,
@@ -403,24 +837,28 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             originator,
             identity_key: OnceCell::new(),
             expected_relay_key: None,
-            certificate_provider: None,
+            certificate_provider: Arc::new(std::sync::Mutex::new(None)),
             socket_options: None,
-            on_live_status: None,
+            on_live_status: Arc::new(std::sync::Mutex::new(None)),
             init_once: OnceCell::new(),
             network,
-            lookup_resolver,
+            lookup_resolver: OnceLock::new(),
+            topic_broadcaster: OnceCell::new(),
             host_cache: HostResolutionCache::new(),
             ws_state: Arc::new(Mutex::new(None)),
             ws_dial_lock: Arc::default(),
             reconnect_active: Arc::new(AtomicBool::new(true)),
+            reconnect_notify: Arc::new(Notify::new()),
             reconnect_supervisor: Arc::new(std::sync::Mutex::new(None)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             poll_interval: DEFAULT_POLL_INTERVAL,
             joined_rooms: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            next_subscription_id: AtomicU64::new(1),
+            subscriptions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             poll_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            live_request_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
-            acked_ids: Arc::new(std::sync::Mutex::new(AckLedger::new(ACKED_IDS))),
+            live_request_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            reack,
+            acked_ids,
             active_payment_mutations: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
@@ -429,6 +867,19 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     #[must_use]
     pub fn new_mainnet(host: String, wallet: W, originator: Option<String>) -> Self {
         Self::new(host, wallet, originator, Network::Mainnet)
+    }
+
+    /// Lazily construct and return the shared overlay `LookupResolver`.
+    pub(crate) fn lookup_resolver(&self) -> &LookupResolver {
+        self.lookup_resolver
+            .get_or_init(|| build_lookup_resolver(&self.network))
+    }
+
+    /// Lazily construct and return the shared overlay `TopicBroadcaster`.
+    pub(crate) async fn topic_broadcaster(&self) -> Result<&TopicBroadcaster, MessageBoxError> {
+        self.topic_broadcaster
+            .get_or_try_init(|| async { build_topic_broadcaster(&self.network) })
+            .await
     }
 
     /// Pin the relay's identity key (hex; case and surrounding whitespace are
@@ -471,6 +922,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .clone()
             .with_transport(Arc::new(PinnedFetch::new(auth_wallet)))
             .with_pin(key.clone(), self.host.clone());
+        self.reack = ReackQueue::new(self.http.clone(), self.acked_ids.clone());
         self.expected_relay_key = Some(key);
         self
     }
@@ -504,10 +956,23 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Register a callback invoked whenever the live WebSocket connection state
     /// changes (`Connecting`, `Live`, `Reconnecting`, `Closed`).
+    ///
+    /// Note: avoid capturing a strong `Arc<MessageBoxClient>` inside the
+    /// callback (use `Weak<MessageBoxClient>` instead), or call
+    /// [`disconnect_web_socket`](Self::disconnect_web_socket) /
+    /// [`clear_callbacks`](Self::clear_callbacks) before dropping.
     #[must_use]
-    pub fn with_on_live_status(mut self, callback: LiveStatusCallback) -> Self {
-        self.on_live_status = Some(callback);
+    pub fn with_on_live_status(self, callback: LiveStatusCallback) -> Self {
+        *lock_ids(&self.on_live_status) = Some(callback);
         self
+    }
+
+    /// Clear registered `on_live_status` and `certificate_provider` callbacks
+    /// immediately, breaking any `Arc<MessageBoxClient>` reference cycles held
+    /// by user closures.
+    pub fn clear_callbacks(&self) {
+        *lock_ids(&self.on_live_status) = None;
+        *lock_ids(&self.certificate_provider) = None;
     }
 
     /// The host a call goes to: `explicit`, else this client's own host.
@@ -549,8 +1014,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// `AuthFetch` answers the same request from the wallet's
     /// `list_certificates`, so the wallet must implement it (see the README).
     #[must_use]
-    pub fn with_certificate_provider(mut self, provider: CertificateProvider) -> Self {
-        self.certificate_provider = Some(provider);
+    pub fn with_certificate_provider(self, provider: CertificateProvider) -> Self {
+        *lock_ids(&self.certificate_provider) = Some(provider);
         self
     }
 
@@ -570,6 +1035,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     #[must_use]
     pub fn with_rate_limit_wait(mut self, wait: Duration) -> Self {
         self.http = self.http.clone().with_rate_limit_wait(wait);
+        self.reack = ReackQueue::new(self.http.clone(), self.acked_ids.clone());
         self
     }
 
@@ -584,12 +1050,18 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         self
     }
 
-    /// Track a background task spawned by a live payment-request listener so
-    /// `disconnect_web_socket()` and `Drop` abort it cleanly.
-    pub(crate) fn register_live_request_task(&self, handle: tokio::task::JoinHandle<()>) {
+    /// Track a background task spawned by a live payment-request listener under
+    /// `room_id` so `leave_room`, `SubscriptionHandle::drop`, `joinFailed`,
+    /// `disconnect_web_socket()`, and `Drop` abort it cleanly.
+    pub(crate) fn register_live_request_task(
+        &self,
+        room_id: String,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
         let mut tasks = lock_ids(&self.live_request_tasks);
-        tasks.retain(|h| !h.is_finished());
-        tasks.push(handle);
+        let list = tasks.entry(room_id).or_default();
+        list.retain(|h| !h.is_finished());
+        list.push(handle);
     }
 
     /// How this client dials its WebSocket at `override_host` or its own host:
@@ -602,14 +1074,26 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         let url = self.relay_host(override_host)?.to_string();
         let joined_rooms = self.joined_rooms.clone();
         let subscriptions = self.subscriptions.clone();
+        let poll_tasks = self.poll_tasks.clone();
+        let live_request_tasks = self.live_request_tasks.clone();
         let on_live_status = self.on_live_status.clone();
+        let reconnect_notify = self.reconnect_notify.clone();
         let on_join_failed: JoinFailedCallback = Arc::new(move |room_id, reason| {
-            lock_ids(&joined_rooms).remove(&room_id);
-            let subs = subscriptions.clone();
-            let room_for_subs = room_id.clone();
-            tokio::spawn(async move {
-                subs.lock().await.remove(&room_for_subs);
-            });
+            {
+                let mut rooms = lock_ids(&joined_rooms);
+                rooms.remove(&room_id);
+                shrink_set_if_oversized(&mut rooms);
+            }
+            let subs_empty = {
+                let mut subs = lock_ids(&subscriptions);
+                subs.remove(&room_id);
+                shrink_map_if_oversized(&mut subs);
+                subs.is_empty()
+            };
+            abort_room_tasks(&poll_tasks, &live_request_tasks, &room_id);
+            if subs_empty {
+                reconnect_notify.notify_one();
+            }
             emit_live_status(
                 &on_live_status,
                 LiveConnectionState::Live,
@@ -629,6 +1113,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             certificate_provider: self.certificate_provider.clone(),
             socket_options: self.socket_options.clone(),
             on_join_failed: Some(on_join_failed),
+            on_disconnect: self.reconnect_notify.clone(),
             wallet: self.wallet.clone(),
             originator: self.originator.clone(),
         })
@@ -856,6 +1341,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         transport: Arc<dyn crate::transport::HttpTransport>,
     ) -> Self {
         self.http = self.http.clone().with_transport(transport);
+        self.reack = ReackQueue::new(self.http.clone(), self.acked_ids.clone());
         self
     }
 
@@ -891,8 +1377,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .map(|ws| ws.is_connected())
             .unwrap_or(false)
         {
-            // Still make sure the supervisor is watching this live socket.
-            self.spawn_reconnect_supervisor(override_host).await?;
+            // Only supervise if there are active subscriptions to keep alive.
+            if !lock_ids(&self.subscriptions).is_empty() {
+                self.spawn_reconnect_supervisor(override_host).await?;
+            }
             return Ok(());
         }
 
@@ -910,25 +1398,29 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         )
         .await?;
 
-        // Start the proactive reconnect supervisor (idempotent) so a later
-        // half-open death is healed in the background, not on the next call.
-        self.spawn_reconnect_supervisor(override_host).await?;
+        // Only spawn the proactive reconnect supervisor when active
+        // subscriptions exist; send-only/HTTP clients keep zero idle tasks.
+        if !lock_ids(&self.subscriptions).is_empty() {
+            self.spawn_reconnect_supervisor(override_host).await?;
+        }
         Ok(())
     }
 
-    /// Spawn the background reconnect supervisor if one is not already active.
+    /// Spawn the event-driven background reconnect supervisor if one is not
+    /// already active and at least one subscription is registered.
     ///
-    /// The supervisor watches the WS connection's `is_connected()` flag. When the
-    /// watchdog (websocket.rs) flips it false on a half-open death — within
-    /// ~READ_DEADLINE, not 20 s+ — the supervisor proactively re-establishes the
-    /// socket with jittered backoff and replays joinRoom + re-subscribes every
-    /// active subscription, WITHOUT waiting for the next send/receive call. This
-    /// is what makes `is_ws_connected()` reflect reality and live delivery resume
-    /// on its own after a transient partition.
+    /// Instead of polling on a 1 Hz timer, the supervisor parks on
+    /// `reconnect_notify` while connected and wakes immediately when the socket
+    /// dispatcher exits, a WS operation errors, a poll task observes
+    /// `!is_connected()`, or subscriptions empty out (in which case the
+    /// supervisor exits cleanly so idle clients hold zero background tasks).
     async fn spawn_reconnect_supervisor(
         &self,
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
+        if lock_ids(&self.subscriptions).is_empty() {
+            return Ok(());
+        }
         if lock_ids(&self.reconnect_supervisor)
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
@@ -938,6 +1430,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         let dial = self.ws_dial(override_host).await?;
 
         let mut slot = lock_ids(&self.reconnect_supervisor);
+        if lock_ids(&self.subscriptions).is_empty() {
+            return Ok(());
+        }
         if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return Ok(());
         }
@@ -949,18 +1444,25 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         let ws_connections = self.ws_connections.clone();
         let ws_dial_lock = self.ws_dial_lock.clone();
         let reconnect_active = self.reconnect_active.clone();
+        let reconnect_notify = self.reconnect_notify.clone();
 
         let handle = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                // Arm the notification BEFORE inspecting state so no disconnect
+                // or unsubscribe event between the check and `.await` is lost.
+                let notified = reconnect_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 if !reconnect_active.load(Ordering::Acquire) {
                     break;
                 }
+                if lock_ids(&subscriptions).is_empty() {
+                    // All subscriptions are gone — exit cleanly instead of
+                    // parking a supervisor task indefinitely.
+                    break;
+                }
 
-                // Only reconnect if (a) a socket exists, (b) it is dead, and
-                // (c) there is at least one active subscription to keep alive.
-                // A fresh client with no live listeners should not hold a socket
-                // open just because the supervisor is running.
                 let needs_reconnect = {
                     let guard = ws_state.lock().await;
                     match guard.as_ref() {
@@ -969,9 +1471,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     }
                 };
                 if !needs_reconnect {
-                    continue;
-                }
-                if subscriptions.lock().await.is_empty() {
+                    notified.await;
                     continue;
                 }
 
@@ -982,8 +1482,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     if !reconnect_active.load(Ordering::Acquire) {
                         return;
                     }
-                    if subscriptions.lock().await.is_empty() {
-                        break;
+                    if lock_ids(&subscriptions).is_empty() {
+                        return;
                     }
                     match reconnect_ws(
                         &ws_state,
@@ -1003,7 +1503,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                             break;
                         }
                         Err(e) => {
-                            if !reconnect_active.load(Ordering::Acquire) {
+                            if !reconnect_active.load(Ordering::Acquire)
+                                || lock_ids(&subscriptions).is_empty()
+                            {
                                 return;
                             }
                             tracing::warn!(error = %e, backoff_ms = backoff.as_millis() as u64, "proactive WS reconnect failed; retrying");
@@ -1011,10 +1513,18 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                             // thundering-herd reconnects across many clients.
                             let jitter = rand::random::<f64>() * 0.5 - 0.25; // [-0.25, +0.25)
                             let millis = backoff.as_millis() as f64 * (1.0 + jitter);
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                millis.max(1.0) as u64
-                            ))
-                            .await;
+                            let sleep_dur =
+                                std::time::Duration::from_millis(millis.max(1.0) as u64);
+                            tokio::select! {
+                                _ = tokio::time::sleep(sleep_dur) => {}
+                                _ = reconnect_notify.notified() => {
+                                    if !reconnect_active.load(Ordering::Acquire)
+                                        || lock_ids(&subscriptions).is_empty()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
                             backoff = (backoff * 2).min(RECONNECT_MAX_BACKOFF);
                         }
                     }
@@ -1049,6 +1559,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     ///    the room from `joined_rooms`.
     ///
     /// All paths deliver `PeerMessage` with decrypted body to the same callback.
+    /// For per-listener scoped cleanup without tearing down other listeners on
+    /// the same room, prefer [`Self::listen_for_live_messages_scoped`] or
+    /// [`Self::subscribe_live_messages`].
     ///
     /// Establishes a WebSocket connection if one is not already active.
     /// `override_host` is reserved for future multi-host WS routing.
@@ -1058,6 +1571,23 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         on_message: Arc<dyn Fn(PeerMessage) + Send + Sync>,
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
+        let handle = self
+            .listen_for_live_messages_scoped(message_box, on_message, override_host)
+            .await?;
+        handle.detach();
+        Ok(())
+    }
+
+    /// Scoped sibling of [`Self::listen_for_live_messages`] returning an RAII
+    /// [`SubscriptionHandle`]. Dropping the handle unregisters ONLY this
+    /// listener; if it was the last listener on the room, its poll backstop is
+    /// aborted and the room is left.
+    pub async fn listen_for_live_messages_scoped(
+        &self,
+        message_box: &str,
+        on_message: Arc<dyn Fn(PeerMessage) + Send + Sync>,
+        override_host: Option<&str>,
+    ) -> Result<SubscriptionHandle, MessageBoxError> {
         // Adapt the legacy `Fn(PeerMessage)` consumer onto the typed core by
         // dropping the authenticated-decrypt flag. Existing consumers (peerpay,
         // payment_requests, adapter) are unaffected — same `PeerMessage` delivery.
@@ -1071,7 +1601,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     body: m.body,
                 });
             });
-        self.listen_for_live_messages_typed(message_box, typed, override_host)
+        self.listen_for_live_messages_typed_scoped(message_box, typed, override_host)
             .await
     }
 
@@ -1089,6 +1619,53 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         on_message: Arc<dyn Fn(AuthenticatedPeerMessage) + Send + Sync>,
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
+        let handle = self
+            .listen_for_live_messages_typed_scoped(message_box, on_message, override_host)
+            .await?;
+        handle.detach();
+        Ok(())
+    }
+
+    /// Channel-based live message subscription returning an RAII
+    /// [`SubscriptionHandle`] and a bounded `mpsc::Receiver`.
+    ///
+    /// Prefer this over callback registration whenever the consumer needs to
+    /// call back into `Arc<MessageBoxClient>` (e.g. to `acknowledge_message` or
+    /// reply): because no user closure is stored inside the client, reference
+    /// cycles between the client and consumer are impossible by construction.
+    pub async fn subscribe_live_messages(
+        &self,
+        message_box: &str,
+        capacity: usize,
+        override_host: Option<&str>,
+    ) -> Result<(SubscriptionHandle, mpsc::Receiver<AuthenticatedPeerMessage>), MessageBoxError>
+    {
+        let cap = capacity.max(1);
+        let (tx, rx) = mpsc::channel::<AuthenticatedPeerMessage>(cap);
+        let box_name = message_box.to_string();
+        let on_message: SubscriptionCallback = Arc::new(move |msg: AuthenticatedPeerMessage| {
+            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
+                tracing::warn!(
+                    message_box = %box_name,
+                    capacity = cap,
+                    "live subscription channel full; dropping message"
+                );
+            }
+        });
+        let handle = self
+            .listen_for_live_messages_typed_scoped(message_box, on_message, override_host)
+            .await?;
+        Ok((handle, rx))
+    }
+
+    /// Scoped sibling of [`Self::listen_for_live_messages_typed`] returning an
+    /// RAII [`SubscriptionHandle`] that removes ONLY this listener on drop.
+    pub async fn listen_for_live_messages_typed_scoped(
+        &self,
+        message_box: &str,
+        on_message: Arc<dyn Fn(AuthenticatedPeerMessage) + Send + Sync>,
+        override_host: Option<&str>,
+    ) -> Result<SubscriptionHandle, MessageBoxError> {
         let effective_host = self.relay_host(override_host)?.to_string();
         let identity_key = self.get_identity_key().await?;
         let room_id = format!("{identity_key}-{message_box}");
@@ -1099,39 +1676,39 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // One user callback, three possible delivery paths (WS primary
         // dispatcher, WS `on_any` fallback, HTTP poll). Wrap once so a
         // `message_id` reaches the user at most once regardless of which path
-        // wins the race.
+        // wins the race. Re-acks funnel through the client's bounded,
+        // deduplicated, batched `ReackQueue` (zero per-message `tokio::spawn`).
         let reack = {
-            let http = self.http.clone();
+            let queue = self.reack.clone();
             let host = effective_host.clone();
             Arc::new(move |id: String| {
-                let http = http.clone();
-                let host = host.clone();
-                tokio::spawn(async move {
-                    crate::http_ops::reacknowledge_on_host(&http, &host, id).await;
-                });
+                queue.enqueue(host.clone(), id);
             }) as Arc<dyn Fn(String) + Send + Sync>
         };
         let deduped = exactly_once(on_message, self.acked_ids.clone(), reack);
-
-        let ws_callback = deduped.clone();
+        let sub_id = self.next_subscription_id.fetch_add(1, Ordering::Relaxed);
+        let ws_callback = deduped;
 
         let ws = self.ws_state.lock().await.clone();
         if let Some(ws) = ws {
             ws.join_room(&room_id).await?;
-            ws.subscribe(event_key.clone(), ws_callback.clone()).await;
+            ws.subscribe_with_id(event_key.clone(), sub_id, ws_callback.clone());
         }
 
         // Register in the subscription registry (multi-subscriber fanout) so
-        // ensure_ws_connected replays every active listener on reconnect and
+        // `reconnect_ws` replays every active listener on reconnect and
         // the deduplicated HTTP poll backstop fans out to every subscriber.
-        self.subscriptions
-            .lock()
-            .await
+        lock_ids(&self.subscriptions)
             .entry(room_id.clone())
             .or_default()
-            .push(ws_callback);
+            .push((sub_id, ws_callback));
 
         lock_ids(&self.joined_rooms).insert(room_id.clone());
+
+        // Start the event-driven reconnect supervisor now that a subscription
+        // is registered (idempotent if already active).
+        self.spawn_reconnect_supervisor(override_host).await?;
+
         emit_live_status(
             &self.on_live_status,
             LiveConnectionState::Live,
@@ -1143,115 +1720,148 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // multiple subscribers on the same room share one poll loop instead of
         // multiplying `/listMessages` traffic against the relay rate limit.
         let poll_key = (effective_host.clone(), room_id.clone());
-        let mut poll_tasks = lock_ids(&self.poll_tasks);
-        let already_polling = poll_tasks
-            .get(&poll_key)
-            .is_some_and(|handle| !handle.is_finished());
-        if !already_polling {
-            let poll_http = self.http.clone();
-            let poll_joined_rooms = self.joined_rooms.clone();
-            let poll_subscriptions = self.subscriptions.clone();
-            let poll_ws_state = self.ws_state.clone();
-            let poll_connections = self.ws_connections.clone();
-            let poll_host = effective_host;
-            let poll_message_box = message_box.to_string();
-            let poll_identity_key = identity_key;
-            let poll_wallet = self.wallet.clone();
-            let poll_originator = self.originator.clone();
-            let poll_room_id = room_id;
-            let mut cadence = PollCadence::new(
-                self.poll_interval,
-                self.ws_connections.load(Ordering::Acquire),
-            );
+        {
+            let mut poll_tasks = lock_ids(&self.poll_tasks);
+            let already_polling = poll_tasks
+                .get(&poll_key)
+                .is_some_and(|handle| !handle.is_finished());
+            if !already_polling {
+                let poll_http = self.http.clone();
+                let poll_joined_rooms = self.joined_rooms.clone();
+                let poll_subscriptions = self.subscriptions.clone();
+                let poll_ws_state = self.ws_state.clone();
+                let poll_connections = self.ws_connections.clone();
+                let poll_reconnect_notify = self.reconnect_notify.clone();
+                let poll_host = effective_host;
+                let poll_message_box = message_box.to_string();
+                let poll_identity_key = identity_key;
+                let poll_wallet = self.wallet.clone();
+                let poll_originator = self.originator.clone();
+                let poll_room_id = room_id.clone();
+                let mut cadence = PollCadence::new(
+                    self.poll_interval,
+                    self.ws_connections.load(Ordering::Acquire),
+                );
 
-            let handle = tokio::spawn(async move {
-                loop {
-                    // Stop when the room is no longer active (leave_room / disconnect was called)
-                    if !lock_ids(&poll_joined_rooms).contains(&poll_room_id) {
-                        break;
-                    }
+                let handle = tokio::spawn(async move {
+                    loop {
+                        // Stop when the room is no longer active (leave_room / disconnect was called)
+                        if !lock_ids(&poll_joined_rooms).contains(&poll_room_id) {
+                            break;
+                        }
 
-                    let connected = poll_ws_state
-                        .lock()
-                        .await
-                        .as_ref()
-                        .is_some_and(|ws| ws.is_connected());
-                    let live = connected.then(|| poll_connections.load(Ordering::Acquire));
-                    if !cadence.due(tokio::time::Instant::now(), live) {
-                        tokio::time::sleep(POLL_TICK).await;
-                        continue;
-                    }
+                        let connected = poll_ws_state
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|ws| ws.is_connected());
+                        if !connected {
+                            // Wake the event-driven reconnect supervisor immediately
+                            // upon observing a dead/half-open socket.
+                            poll_reconnect_notify.notify_one();
+                        }
+                        let live = connected.then(|| poll_connections.load(Ordering::Acquire));
+                        if !cadence.due(tokio::time::Instant::now(), live) {
+                            tokio::time::sleep(POLL_TICK).await;
+                            continue;
+                        }
 
-                    // Fan out to every registered subscriber on this room; each
-                    // subscriber's own `exactly_once` wrapper suppresses anything
-                    // WS already delivered.
-                    let listed = poll_list_messages(
-                        &poll_http,
-                        &poll_host,
-                        &poll_message_box,
-                        &poll_identity_key,
-                        &poll_wallet,
-                        poll_originator.as_deref(),
-                    )
-                    .await;
-                    let failure = match listed {
-                        Ok(messages) => {
-                            let callbacks = poll_subscriptions
-                                .lock()
-                                .await
-                                .get(&poll_room_id)
-                                .cloned()
-                                .unwrap_or_default();
-                            for msg in messages {
-                                for cb in &callbacks {
-                                    let msg_clone = msg.clone();
-                                    let cb_ref = cb.clone();
-                                    if let Err(payload) = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(move || {
-                                            cb_ref(msg_clone);
-                                        }),
-                                    ) {
-                                        tracing::error!(
-                                            room_id = %poll_room_id,
-                                            panic = ?payload,
-                                            "poll subscriber callback panicked; isolated from poll loop"
-                                        );
+                        // Fan out to every registered subscriber on this room; each
+                        // subscriber's own `exactly_once` wrapper suppresses anything
+                        // WS already delivered.
+                        let listed = poll_list_messages(
+                            &poll_http,
+                            &poll_host,
+                            &poll_message_box,
+                            &poll_identity_key,
+                            &poll_wallet,
+                            poll_originator.as_deref(),
+                        )
+                        .await;
+                        let failure = match listed {
+                            Ok(messages) => {
+                                let callbacks: Vec<SubscriptionCallback> = {
+                                    let guard = lock_ids(&poll_subscriptions);
+                                    guard
+                                        .get(&poll_room_id)
+                                        .map(|list| list.iter().map(|(_, cb)| cb.clone()).collect())
+                                        .unwrap_or_default()
+                                };
+                                for msg in messages {
+                                    if let Some((last, rest)) = callbacks.split_last() {
+                                        for cb in rest {
+                                            let msg_clone = msg.clone();
+                                            let cb_ref = cb.clone();
+                                            if let Err(payload) = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(move || {
+                                                    cb_ref(msg_clone);
+                                                }),
+                                            ) {
+                                                tracing::error!(
+                                                    room_id = %poll_room_id,
+                                                    panic = ?payload,
+                                                    "poll subscriber callback panicked; isolated from poll loop"
+                                                );
+                                            }
+                                        }
+                                        let cb_ref = last.clone();
+                                        if let Err(payload) = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(move || {
+                                                cb_ref(msg);
+                                            }),
+                                        ) {
+                                            tracing::error!(
+                                                room_id = %poll_room_id,
+                                                panic = ?payload,
+                                                "poll subscriber callback panicked; isolated from poll loop"
+                                            );
+                                        }
                                     }
                                 }
+                                None
                             }
-                            None
-                        }
-                        Err(e) => {
-                            // Only the list-size bound fails as Validation: the
-                            // box holds more than one list may carry, and the
-                            // relay does not paginate.
-                            if matches!(e, MessageBoxError::Validation(_)) {
-                                tracing::error!(
-                                    room_id = %poll_room_id,
-                                    error = %e,
-                                    "poll backstop cannot list this box; live delivery continues"
-                                );
-                            } else {
-                                tracing::warn!(
-                                    room_id = %poll_room_id,
-                                    error = %e,
-                                    "poll backstop failed; message catch-up delayed"
-                                );
+                            Err(e) => {
+                                // Only the list-size bound fails as Validation: the
+                                // box holds more than one list may carry, and the
+                                // relay does not paginate.
+                                if matches!(e, MessageBoxError::Validation(_)) {
+                                    tracing::error!(
+                                        room_id = %poll_room_id,
+                                        error = %e,
+                                        "poll backstop cannot list this box; live delivery continues"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        room_id = %poll_room_id,
+                                        error = %e,
+                                        "poll backstop failed; message catch-up delayed"
+                                    );
+                                }
+                                Some(e)
                             }
-                            Some(e)
-                        }
-                    };
-                    cadence.listed(
-                        tokio::time::Instant::now(),
-                        live.is_some(),
-                        failure.as_ref(),
-                    );
-                }
-            });
-            poll_tasks.insert(poll_key, handle);
+                        };
+                        cadence.listed(
+                            tokio::time::Instant::now(),
+                            live.is_some(),
+                            failure.as_ref(),
+                        );
+                    }
+                });
+                poll_tasks.insert(poll_key, handle);
+            }
         }
 
-        Ok(())
+        Ok(SubscriptionHandle {
+            room_id,
+            sub_id,
+            detached: false,
+            subscriptions: self.subscriptions.clone(),
+            joined_rooms: self.joined_rooms.clone(),
+            poll_tasks: self.poll_tasks.clone(),
+            live_request_tasks: self.live_request_tasks.clone(),
+            ws_state: self.ws_state.clone(),
+            reconnect_notify: self.reconnect_notify.clone(),
+        })
     }
 
     /// Send a message via WebSocket with 10-second ack timeout and HTTP fallback.
@@ -1576,18 +2186,20 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // WS emit. The HTTP poll backstop loop breaks when `joined_rooms` no
         // longer contains the room (and its handle is aborted immediately), and
         // reconnect-replay is driven by `subscriptions`.
-        lock_ids(&self.joined_rooms).remove(&room_id);
-        self.subscriptions.lock().await.remove(&room_id);
         {
-            let mut poll_tasks = lock_ids(&self.poll_tasks);
-            poll_tasks.retain(|(_, key_room), handle| {
-                if key_room == &room_id {
-                    handle.abort();
-                    false
-                } else {
-                    true
-                }
-            });
+            let mut joined = lock_ids(&self.joined_rooms);
+            joined.remove(&room_id);
+            shrink_set_if_oversized(&mut joined);
+        }
+        let subs_empty = {
+            let mut subs = lock_ids(&self.subscriptions);
+            subs.remove(&room_id);
+            shrink_map_if_oversized(&mut subs);
+            subs.is_empty()
+        };
+        abort_room_tasks(&self.poll_tasks, &self.live_request_tasks, &room_id);
+        if subs_empty {
+            self.reconnect_notify.notify_one();
         }
         // Best-effort server-side leave. The local teardown above already stopped
         // the poll loop; the server also drops the room on disconnect. A failed
@@ -1611,24 +2223,47 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     }
 
     /// Disconnect the WebSocket connection and tear down all joined rooms,
-    /// subscriptions, reconnect supervisor, HTTP poll backstop tasks, and live
-    /// payment request listener tasks.
+    /// subscriptions, reconnect supervisor, re-ack worker, HTTP poll backstop
+    /// tasks, and live payment request listener tasks.
     ///
-    /// Serializes with any in-flight connect/reconnect via `ws_dial_lock` and
+    /// Serializes with any in-flight connect/reconnect via `ws_dial_lock`,
     /// clears `reconnect_active` first so no zombie socket can be installed
-    /// concurrently. Safe to call when no connection is active (no-op).
+    /// concurrently, emits [`LiveConnectionState::Closed`], and then clears
+    /// stored user callbacks (`on_live_status`, `certificate_provider`) to break
+    /// any `Arc<MessageBoxClient>` reference cycles. Safe to call when no
+    /// connection is active (no-op).
     pub async fn disconnect_web_socket(&self) -> Result<(), MessageBoxError> {
         self.reconnect_active.store(false, Ordering::Release);
+        self.reconnect_notify.notify_waiters();
         if let Some(handle) = lock_ids(&self.reconnect_supervisor).take() {
             handle.abort();
         }
-        lock_ids(&self.joined_rooms).clear();
-        self.subscriptions.lock().await.clear();
-        for (_, handle) in lock_ids(&self.poll_tasks).drain() {
-            handle.abort();
+        self.reack.stop();
+        {
+            let mut joined = lock_ids(&self.joined_rooms);
+            joined.clear();
+            joined.shrink_to(0);
         }
-        for handle in lock_ids(&self.live_request_tasks).drain(..) {
-            handle.abort();
+        {
+            let mut subs = lock_ids(&self.subscriptions);
+            subs.clear();
+            subs.shrink_to(0);
+        }
+        {
+            let mut poll_tasks = lock_ids(&self.poll_tasks);
+            for (_, handle) in poll_tasks.drain() {
+                handle.abort();
+            }
+            poll_tasks.shrink_to(0);
+        }
+        {
+            let mut live_tasks = lock_ids(&self.live_request_tasks);
+            for (_, handles) in live_tasks.drain() {
+                for handle in handles {
+                    handle.abort();
+                }
+            }
+            live_tasks.shrink_to(0);
         }
         // Wait for any in-flight `reconnect_ws` dial to notice `reconnect_active == false`
         // and finish tearing down before we take and close the installed socket.
@@ -1645,6 +2280,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             &self.joined_rooms,
             Some("disconnected".to_string()),
         );
+        // Break any Arc<MessageBoxClient> cycles held inside user callbacks
+        // now that the final Closed status has been delivered.
+        self.clear_callbacks();
         result
     }
 
@@ -1672,8 +2310,8 @@ const LIVE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 /// fallback, or the HTTP poll backstop. Without this, a server that both pushes
 /// and is polled (or an `on_any`/dispatcher race) fires the callback twice.
 ///
-/// Dedup is bounded to the most recent 10,000 distinct ids (FIFO eviction), so a
-/// duplicate separated from its original by more than 10,000 intervening ids can
+/// Dedup is bounded to the most recent 2,048 distinct ids (FIFO eviction), so a
+/// duplicate separated from its original by more than 2,048 intervening ids can
 /// still slip through — acceptable for the single-use-mailbox traffic this
 /// serves. This suppresses duplicates only; delivery liveness comes from the
 /// WS + poll paths, not from this wrapper.
@@ -1693,7 +2331,9 @@ fn exactly_once(
     acked: Arc<std::sync::Mutex<AckLedger>>,
     reack: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Arc<dyn Fn(AuthenticatedPeerMessage) + Send + Sync> {
-    let seen = Arc::new(std::sync::Mutex::new(BoundedIdSet::new(10_000)));
+    let seen = Arc::new(std::sync::Mutex::new(BoundedIdSet::new(
+        DEFAULT_LISTENER_DEDUP_IDS,
+    )));
     Arc::new(move |msg: AuthenticatedPeerMessage| {
         let state = lock_ids(&acked).state(&msg.message_id);
         match state {
@@ -1704,7 +2344,7 @@ fn exactly_once(
             }
             AckState::Unacked => {}
         }
-        if lock_ids(&seen).insert(msg.message_id.clone()) {
+        if lock_ids(&seen).insert(&msg.message_id) {
             inner(msg);
         }
     })
@@ -1877,8 +2517,9 @@ impl AckLedger {
                     self.in_flight.remove(id);
                 }
             }
-            self.acked.insert(id.clone());
+            self.acked.insert(id.as_str());
         }
+        shrink_map_if_oversized(&mut self.in_flight);
     }
 }
 
@@ -1917,12 +2558,13 @@ impl Drop for AckInFlight {
 
 /// A bounded set with FIFO eviction for deduplicating message IDs.
 ///
-/// Prevents unbounded memory growth in the HTTP polling fallback task.
-/// When the set reaches `capacity`, the oldest entry is evicted before
-/// inserting the new one.
+/// Prevents unbounded memory growth in the HTTP polling fallback task and
+/// acknowledgement ledger. Each ID is stored once behind an `Arc<str>` shared
+/// between the hash set and FIFO queue (eliminating the duplicate `String`
+/// allocation per entry).
 pub(crate) struct BoundedIdSet {
-    set: HashSet<String>,
-    order: VecDeque<String>,
+    set: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
     capacity: usize,
 }
 
@@ -1938,8 +2580,9 @@ impl BoundedIdSet {
     }
 
     /// Insert an ID. Returns `true` if the ID was new (not previously seen).
-    pub(crate) fn insert(&mut self, id: String) -> bool {
-        if self.set.contains(&id) {
+    pub(crate) fn insert(&mut self, id: impl AsRef<str>) -> bool {
+        let id_str = id.as_ref();
+        if self.set.contains(id_str) {
             return false;
         }
         if self.order.len() >= self.capacity {
@@ -1947,14 +2590,24 @@ impl BoundedIdSet {
                 self.set.remove(&old);
             }
         }
-        self.set.insert(id.clone());
-        self.order.push_back(id);
+        let shared: Arc<str> = Arc::from(id_str);
+        self.set.insert(Arc::clone(&shared));
+        self.order.push_back(shared);
         debug_assert_eq!(
             self.set.len(),
             self.order.len(),
             "BoundedIdSet internal invariant violated: set/deque size mismatch"
         );
         true
+    }
+
+    /// Clear all entries and release oversized backing buffers.
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.set.clear();
+        self.set.shrink_to(0);
+        self.order.clear();
+        self.order.shrink_to(0);
     }
 
     /// Returns the number of IDs currently tracked.
@@ -2010,13 +2663,23 @@ where
 
     let mut result = Vec::with_capacity(list_response.messages.len());
     for msg in list_response.messages {
-        // Simple body extraction: if the body is a wrapped envelope, extract the message field.
-        let plain_body = extract_plain_body(&msg.body);
-        // Typed decrypt: carry authenticated-decrypt provenance through the poll
-        // backstop so the MPC transport fails-closed identically on this path.
+        if msg.body.len() > crate::http_ops::MAX_LIST_MESSAGE_BODY_BYTES {
+            result.push(AuthenticatedPeerMessage {
+                message_id: msg.message_id,
+                sender: msg.sender,
+                recipient: identity_key.to_string(),
+                message_box: message_box.to_string(),
+                authenticated_decrypt: false,
+                body: crate::http_ops::OVERSIZED_MESSAGE_BODY.to_string(),
+            });
+            continue;
+        }
+        // Typed decrypt unwraps any `{"message": ...}` payment envelope in a single
+        // pass without building a full `serde_json::Value` DOM, and carries
+        // authenticated-decrypt provenance so fail-closed callers match WS push.
         let outcome = crate::encryption::try_decrypt_message_typed(
             wallet,
-            &plain_body,
+            &msg.body,
             &msg.sender,
             originator,
         )
@@ -2033,22 +2696,6 @@ where
     }
 
     Ok(result)
-}
-
-/// Extract the plain message body from a potentially server-wrapped envelope.
-///
-/// The server sometimes wraps messages as `{"message": "...", "payment": {...}}`.
-/// This helper unwraps it. If the body isn't a wrapped envelope, returns it as-is.
-fn extract_plain_body(body: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(message) = v.get("message") {
-            return match message {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-        }
-    }
-    body.to_string()
 }
 
 /// Check if a successful (2xx) HTTP response body contains a server-level
@@ -2398,7 +3045,7 @@ mod tests {
             None,
             Network::Mainnet,
         );
-        let subs = client.subscriptions.lock().await;
+        let subs = lock_ids(&client.subscriptions);
         assert!(subs.is_empty(), "subscriptions must be empty on new client");
     }
 
@@ -2427,16 +3074,13 @@ mod tests {
                 fired_clone.store(true, Ordering::SeqCst);
             });
 
-        client
-            .subscriptions
-            .lock()
-            .await
+        lock_ids(&client.subscriptions)
             .entry(room_id.clone())
             .or_default()
-            .push(callback.clone());
+            .push((1, callback.clone()));
 
         // Verify it was stored
-        let subs = client.subscriptions.lock().await;
+        let subs = lock_ids(&client.subscriptions);
         assert!(subs.contains_key(&room_id), "room_id must be in registry");
         assert_eq!(subs.len(), 1, "registry must have exactly one entry");
 
@@ -2444,7 +3088,7 @@ mod tests {
         let cbs = subs.get(&room_id).cloned().expect("callbacks must exist");
         drop(subs);
         assert_eq!(cbs.len(), 1);
-        cbs[0](crate::types::AuthenticatedPeerMessage {
+        (cbs[0].1)(crate::types::AuthenticatedPeerMessage {
             message_id: "test".to_string(),
             sender: "03sender".to_string(),
             recipient: identity_key.clone(),
@@ -2477,18 +3121,15 @@ mod tests {
         // Insert a dummy callback
         let cb: Arc<dyn Fn(crate::types::AuthenticatedPeerMessage) + Send + Sync> =
             Arc::new(|_| {});
-        client
-            .subscriptions
-            .lock()
-            .await
+        lock_ids(&client.subscriptions)
             .entry(room_id.clone())
             .or_default()
-            .push(cb);
-        assert_eq!(client.subscriptions.lock().await.len(), 1, "inserted");
+            .push((1, cb));
+        assert_eq!(lock_ids(&client.subscriptions).len(), 1, "inserted");
 
         // Remove it directly (simulates what leave_room does)
-        client.subscriptions.lock().await.remove(&room_id);
-        assert!(client.subscriptions.lock().await.is_empty(), "removed");
+        lock_ids(&client.subscriptions).remove(&room_id);
+        assert!(lock_ids(&client.subscriptions).is_empty(), "removed");
     }
 
     /// P0-4: `get_joined_rooms()` must never panic when called inside a Tokio async runtime.
@@ -2525,13 +3166,10 @@ mod tests {
 
         lock_ids(&client.joined_rooms).insert("02abc-inbox".to_string());
         let cb: SubscriptionCallback = Arc::new(|_| {});
-        client
-            .subscriptions
-            .lock()
-            .await
+        lock_ids(&client.subscriptions)
             .entry("02abc-inbox".to_string())
             .or_default()
-            .push(cb);
+            .push((1, cb));
         let poll_handle = tokio::spawn(async {
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
@@ -2543,7 +3181,7 @@ mod tests {
         client.disconnect_web_socket().await.unwrap();
 
         assert!(client.get_joined_rooms().is_empty());
-        assert!(client.subscriptions.lock().await.is_empty());
+        assert!(lock_ids(&client.subscriptions).is_empty());
         assert!(lock_ids(&client.poll_tasks).is_empty());
         let recorded = statuses.lock().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -2628,8 +3266,8 @@ mod tests {
     #[test]
     fn bounded_id_set_rejects_duplicates() {
         let mut set = super::BoundedIdSet::new(100);
-        assert!(set.insert("a".to_string()), "first insert returns true");
-        assert!(!set.insert("a".to_string()), "duplicate returns false");
+        assert!(set.insert("a"), "first insert returns true");
+        assert!(!set.insert("a"), "duplicate returns false");
         assert_eq!(set.len(), 1);
     }
 
@@ -2637,20 +3275,17 @@ mod tests {
     #[test]
     fn bounded_id_set_evicts_oldest() {
         let mut set = super::BoundedIdSet::new(3);
-        set.insert("a".to_string());
-        set.insert("b".to_string());
-        set.insert("c".to_string());
+        set.insert("a");
+        set.insert("b");
+        set.insert("c");
         // At capacity — next insert should evict "a"
-        assert!(set.insert("d".to_string()));
+        assert!(set.insert("d"));
         assert!(!set.contains("a"), "oldest entry must be evicted");
         assert!(set.contains("b"));
         assert!(set.contains("c"));
         assert!(set.contains("d"));
         // "a" is now unknown — should be insertable again
-        assert!(
-            set.insert("a".to_string()),
-            "evicted entry can be re-inserted"
-        );
+        assert!(set.insert("a"), "evicted entry can be re-inserted");
     }
 
     /// BoundedIdSet panics on capacity=0.
@@ -2927,10 +3562,13 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }),
         );
-        client.register_live_request_task(tokio::spawn(async move {
-            let _guard = live_tx;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }));
+        client.register_live_request_task(
+            "room-1".to_string(),
+            tokio::spawn(async move {
+                let _guard = live_tx;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }),
+        );
 
         drop(client);
 
@@ -2966,5 +3604,331 @@ mod tests {
             .await
             .expect_err("oversized live body must be rejected");
         assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Memory-leak & cloud-RAM regression tests (F-02, F-04, F-05, F-08, F-09, F-10)
+    // -----------------------------------------------------------------------
+
+    /// F-02: `disconnect_web_socket()` clears `on_live_status`,
+    /// `certificate_provider`, and `subscriptions` so `Arc<MessageBoxClient>`
+    /// reference cycles held inside user closures are broken cleanly.
+    #[tokio::test]
+    async fn disconnect_web_socket_breaks_arc_client_cycles_in_callbacks() {
+        let cycle_slot: Arc<OnceLock<Arc<MessageBoxClient<ArcWallet>>>> = Arc::new(OnceLock::new());
+        let status_slot = cycle_slot.clone();
+        let cert_slot = cycle_slot.clone();
+        let sub_slot = cycle_slot.clone();
+
+        let client = Arc::new(
+            MessageBoxClient::new(
+                "https://example.com".to_string(),
+                ArcWallet::new(),
+                None,
+                Network::Local,
+            )
+            .with_on_live_status(Arc::new(move |_status| {
+                let _ = status_slot.get();
+            }))
+            .with_certificate_provider(Arc::new(move |_verifier, _req| {
+                let slot = cert_slot.clone();
+                Box::pin(async move {
+                    let _ = slot.get();
+                    Ok(Vec::new())
+                })
+            })),
+        );
+
+        // Form a real Arc<MessageBoxClient> cycle through all three callback slots.
+        cycle_slot
+            .set(Arc::clone(&client))
+            .ok()
+            .expect("set cycle slot");
+        lock_ids(&client.subscriptions)
+            .entry("02abc-inbox".to_string())
+            .or_default()
+            .push((
+                1,
+                Arc::new(move |_msg| {
+                    let _ = sub_slot.get();
+                }),
+            ));
+
+        let weak = Arc::downgrade(&client);
+        // Drop our external OnceLock handle; only the callbacks hold `cycle_slot` now.
+        drop(cycle_slot);
+        assert!(
+            weak.strong_count() >= 2,
+            "cycle must exist before disconnect"
+        );
+
+        client.disconnect_web_socket().await.expect("disconnect");
+        drop(client);
+
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "disconnect_web_socket must break all Arc<MessageBoxClient> callback cycles"
+        );
+    }
+
+    /// F-04: `ReackQueue` deduplicates and batches a storm of duplicate acked
+    /// message IDs through a single bounded worker instead of spawning one task
+    /// per duplicate, and `disconnect_web_socket()` aborts the worker cleanly.
+    #[tokio::test]
+    async fn reack_queue_deduplicates_and_batches_storm() {
+        use crate::transport::scripted::ScriptedTransport;
+        use serde_json::json;
+
+        let transport = ScriptedTransport::new();
+        for _ in 0..16 {
+            transport.push(200, &[], json!({ "status": "success" }));
+        }
+        let client = MessageBoxClient::new(
+            "https://relay.example".to_string(),
+            ArcWallet::new(),
+            None,
+            Network::Local,
+        )
+        .with_transport(transport.clone());
+
+        // Enqueue 500 re-acks across only 85 distinct IDs (heavy duplication storm).
+        for round in 0..5 {
+            for i in 0..80 {
+                client
+                    .reack
+                    .enqueue("https://relay.example".to_string(), format!("dup-{i}"));
+            }
+            // Extra burst of identical ID in the same batch.
+            for _ in 0..20 {
+                client
+                    .reack
+                    .enqueue("https://relay.example".to_string(), format!("hot-{round}"));
+            }
+        }
+
+        // Wait for the single worker to drain all queued batches.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let pending_empty = lock_ids(&client.reack.state).queued.is_empty();
+                let sent_count = transport.sent().len();
+                if pending_empty && sent_count >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("reack worker must drain promptly");
+
+        let sent = transport.sent();
+        assert!(
+            sent.len() <= 10,
+            "500 re-ack triggers must coalesce into a handful of batched requests, got {}",
+            sent.len()
+        );
+        assert!(
+            sent.iter()
+                .all(|req| req.url.ends_with("/acknowledgeMessage")),
+            "all requests must target /acknowledgeMessage"
+        );
+
+        // disconnect_web_socket must stop the re-ack worker cleanly.
+        client.disconnect_web_socket().await.expect("disconnect");
+        assert!(
+            lock_ids(&client.reack.state).worker.is_none(),
+            "reack worker handle must be cleared on disconnect"
+        );
+    }
+
+    /// F-05: `leave_room` aborts live request tasks belonging to the left room
+    /// without disturbing tasks registered for other rooms.
+    #[tokio::test]
+    async fn leave_room_aborts_live_request_tasks_for_room_only() {
+        let client = MessageBoxClient::new(
+            "https://example.com".to_string(),
+            ArcWallet::new(),
+            None,
+            Network::Local,
+        );
+        let id_key = client.get_identity_key().await.expect("identity key");
+        let room_a = format!("{id_key}-payment_requests");
+        let room_b = format!("{id_key}-other_box");
+
+        let (tx_a, rx_a) = tokio::sync::oneshot::channel::<()>();
+        let (tx_b, mut rx_b) = tokio::sync::oneshot::channel::<()>();
+
+        client.register_live_request_task(
+            room_a,
+            tokio::spawn(async move {
+                let _guard = tx_a;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }),
+        );
+        client.register_live_request_task(
+            room_b,
+            tokio::spawn(async move {
+                let _guard = tx_b;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }),
+        );
+
+        client
+            .leave_room("payment_requests", None)
+            .await
+            .expect("leave_room");
+
+        // Room A's live request task must abort immediately; Room B must stay alive.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(rx_a.await.is_err(), "room A task must be aborted");
+        })
+        .await
+        .expect("abort timeout");
+        assert!(
+            matches!(
+                rx_b.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "room B task must remain alive"
+        );
+
+        client.disconnect_web_socket().await.expect("disconnect");
+        assert!(rx_b.await.is_err(), "disconnect must abort remaining tasks");
+    }
+
+    /// F-08: `MessageBoxClient::new` must NOT eagerly initialize the overlay
+    /// `LookupResolver` or `TopicBroadcaster` (avoids ~200-400 KiB of unused
+    /// reqwest/TLS/SHIP state per client).
+    #[test]
+    fn overlay_clients_are_lazily_initialized() {
+        let client = MessageBoxClient::new(
+            "https://example.com".to_string(),
+            ArcWallet::new(),
+            None,
+            Network::Mainnet,
+        );
+        assert!(
+            client.lookup_resolver.get().is_none(),
+            "LookupResolver must be initialized lazily on first overlay lookup"
+        );
+        assert!(
+            !client.topic_broadcaster.initialized(),
+            "TopicBroadcaster must be initialized lazily on first overlay broadcast"
+        );
+    }
+
+    /// F-09: `HostResolutionCache` shrinks its backing HashMap capacity after
+    /// churn/invalidation and `clear()`.
+    #[test]
+    fn host_resolution_cache_shrinks_after_churn() {
+        let cache = HostResolutionCache::new();
+        for i in 0..200 {
+            cache.insert(
+                format!("02{:064x}", i),
+                Some(format!("https://h{i}.example")),
+            );
+        }
+        let peak_cap = cache.capacity();
+        assert!(peak_cap >= 200, "peak capacity {peak_cap} should cover 200");
+
+        for i in 0..200 {
+            cache.invalidate(&format!("02{:064x}", i));
+        }
+        assert_eq!(cache.len(), 0);
+        let shrunk_cap = cache.capacity();
+        assert!(
+            shrunk_cap < peak_cap,
+            "capacity must shrink after draining (peak={peak_cap}, now={shrunk_cap})"
+        );
+
+        for i in 0..100 {
+            cache.insert(
+                format!("03{:064x}", i),
+                Some(format!("https://r{i}.example")),
+            );
+        }
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.capacity(), 0, "clear() must shrink capacity to 0");
+    }
+
+    /// F-09 & F-10: `BoundedIdSet` shares a single `Arc<str>` allocation
+    /// between `set` and `order` (zero duplicate String per entry), and
+    /// `clear()` releases backing storage.
+    #[test]
+    fn bounded_id_set_shares_arc_and_clear_shrinks() {
+        let mut set = BoundedIdSet::new(512);
+        for i in 0..512 {
+            assert!(set.insert(format!("msg-{i:04}")));
+        }
+        let front = set.order.front().expect("non-empty");
+        assert_eq!(
+            Arc::strong_count(front),
+            2,
+            "each ID must be shared via Arc<str> between set and order"
+        );
+        set.clear();
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.set.capacity(), 0);
+        assert_eq!(set.order.capacity(), 0);
+    }
+
+    /// F-10: `poll_list_messages` enforces `MAX_LIST_MESSAGE_BODY_BYTES`
+    /// identically to `list_messages_from_host`, replacing oversized bodies
+    /// with `OVERSIZED_MESSAGE_BODY` and `authenticated_decrypt: false`.
+    #[tokio::test]
+    async fn poll_list_messages_caps_oversized_body_without_decrypt() {
+        use crate::transport::scripted::ScriptedTransport;
+        use serde_json::json;
+
+        let transport = ScriptedTransport::new();
+        let oversized = "a".repeat(crate::http_ops::MAX_LIST_MESSAGE_BODY_BYTES + 1);
+        transport.push(
+            200,
+            &[],
+            json!({
+                "status": "success",
+                "messages": [
+                    {
+                        "messageId": "big-1",
+                        "body": oversized,
+                        "sender": "03sender"
+                    },
+                    {
+                        "messageId": "ok-1",
+                        "body": "{\"message\":\"hello\"}",
+                        "sender": "03sender"
+                    }
+                ]
+            }),
+        );
+
+        let wallet = ArcWallet::new();
+        let client = MessageBoxClient::new(
+            "https://relay.example".to_string(),
+            wallet.clone(),
+            None,
+            Network::Local,
+        )
+        .with_transport(transport);
+
+        let msgs = poll_list_messages(
+            &client.http,
+            "https://relay.example",
+            "inbox",
+            "02me",
+            &wallet,
+            None,
+        )
+        .await
+        .expect("poll_list_messages");
+
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].message_id, "big-1");
+        assert_eq!(msgs[0].body, crate::http_ops::OVERSIZED_MESSAGE_BODY);
+        assert!(!msgs[0].authenticated_decrypt);
+        assert_eq!(msgs[1].message_id, "ok-1");
+        assert_eq!(msgs[1].body, "hello");
+        assert!(!msgs[1].authenticated_decrypt);
     }
 }

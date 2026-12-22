@@ -49,6 +49,7 @@ use crate::types::{
 const MAX_HOST_CACHE_ENTRIES: usize = 4_096;
 const HOST_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(60);
 const HOST_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
+const HOST_CACHE_SWEEP_INTERVAL: usize = 64;
 
 #[derive(Clone)]
 struct HostCacheEntry {
@@ -56,11 +57,17 @@ struct HostCacheEntry {
     expires_at: Instant,
 }
 
+#[derive(Default)]
+struct HostCacheState {
+    entries: HashMap<String, HostCacheEntry>,
+    inserts_since_sweep: usize,
+}
+
 type InFlightLookup = tokio::sync::watch::Receiver<Option<Option<String>>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct HostResolutionCache {
-    entries: Arc<Mutex<HashMap<String, HostCacheEntry>>>,
+    state: Arc<Mutex<HostCacheState>>,
     inflight: Arc<Mutex<HashMap<String, InFlightLookup>>>,
 }
 
@@ -71,12 +78,13 @@ impl HostResolutionCache {
 
     pub(crate) fn get(&self, key: &str) -> Option<Option<String>> {
         let now = Instant::now();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(key) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.entries.get(key) {
             if entry.expires_at > now {
                 return Some(entry.host.clone());
             }
-            map.remove(key);
+            state.entries.remove(key);
+            crate::client::shrink_map_if_oversized(&mut state.entries);
         }
         None
     }
@@ -88,20 +96,26 @@ impl HostResolutionCache {
         } else {
             HOST_CACHE_NEGATIVE_TTL
         };
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_HOST_CACHE_ENTRIES && !map.contains_key(&key) {
-            map.retain(|_, v| v.expires_at > now);
-            if map.len() >= MAX_HOST_CACHE_ENTRIES {
-                if let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_key);
-                }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.inserts_since_sweep = state.inserts_since_sweep.saturating_add(1);
+        if state.inserts_since_sweep >= HOST_CACHE_SWEEP_INTERVAL
+            || (state.entries.len() >= MAX_HOST_CACHE_ENTRIES && !state.entries.contains_key(&key))
+        {
+            state.inserts_since_sweep = 0;
+            state.entries.retain(|_, v| v.expires_at > now);
+            crate::client::shrink_map_if_oversized(&mut state.entries);
+        }
+        if state.entries.len() >= MAX_HOST_CACHE_ENTRIES && !state.entries.contains_key(&key) {
+            if let Some(oldest_key) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                state.entries.remove(&oldest_key);
             }
         }
-        map.insert(
+        state.entries.insert(
             key,
             HostCacheEntry {
                 host,
@@ -112,17 +126,34 @@ impl HostResolutionCache {
 
     pub(crate) fn invalidate(&self, key: &str) {
         let normalized = key.trim().to_ascii_lowercase();
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&normalized);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.remove(&normalized);
+        crate::client::shrink_map_if_oversized(&mut state.entries);
     }
 
     pub(crate) fn clear(&self) {
-        self.entries
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.clear();
+        state.entries.shrink_to(0);
+        state.inserts_since_sweep = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .entries
+            .capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     /// Look up `key` in the cache, coalescing concurrent misses via a
@@ -161,11 +192,13 @@ impl HostResolutionCache {
                 }
                 impl Drop for InFlightCleanup<'_> {
                     fn drop(&mut self) {
-                        self.cache
+                        let mut inflight = self
+                            .cache
                             .inflight
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&self.key);
+                            .unwrap_or_else(|e| e.into_inner());
+                        inflight.remove(&self.key);
+                        crate::client::shrink_map_if_oversized(&mut inflight);
                         if let Some(tx) = self.tx.take() {
                             let _ = tx.send(Some(None));
                         }
@@ -210,6 +243,24 @@ pub(crate) fn build_lookup_resolver(
         host_overrides,
         ..Default::default()
     })
+}
+
+/// Build the shared overlay `TopicBroadcaster` for `tm_messagebox` broadcasts.
+pub(crate) fn build_topic_broadcaster(
+    network: &bsv::services::overlay_tools::Network,
+) -> Result<TopicBroadcaster, MessageBoxError> {
+    TopicBroadcaster::new(
+        vec!["tm_messagebox".to_string()],
+        TopicBroadcasterConfig {
+            network: network.clone(),
+            ..Default::default()
+        },
+        LookupResolver::new(LookupResolverConfig {
+            network: network.clone(),
+            ..Default::default()
+        }),
+    )
+    .map_err(|e| MessageBoxError::Overlay(format!("build broadcaster: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +492,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         };
 
         let answer = self
-            .lookup_resolver
+            .lookup_resolver()
             .query(&question, None)
             .await
             .map_err(|e| MessageBoxError::Overlay(e.to_string()))?;
@@ -596,19 +647,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .id()
             .map_err(|e| MessageBoxError::Overlay(format!("tx.id(): {e}")))?;
 
-        // Broadcast the original BEEF bytes via TopicBroadcaster.
-        let broadcaster = TopicBroadcaster::new(
-            vec!["tm_messagebox".to_string()],
-            TopicBroadcasterConfig {
-                network: self.network.clone(),
-                ..Default::default()
-            },
-            LookupResolver::new(LookupResolverConfig {
-                network: self.network.clone(),
-                ..Default::default()
-            }),
-        )
-        .map_err(|e| MessageBoxError::Overlay(format!("build broadcaster: {e}")))?;
+        // Broadcast the original BEEF bytes via the cached TopicBroadcaster.
+        let broadcaster = self.topic_broadcaster().await?;
 
         broadcaster.broadcast_beef(beef_bytes).await.map_err(|e| {
             MessageBoxError::Overlay(format!("broadcast failed: {}", e.description))
@@ -788,18 +828,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .id()
             .map_err(|e| MessageBoxError::Overlay(format!("signed_tx.id(): {e}")))?;
 
-        let broadcaster = TopicBroadcaster::new(
-            vec!["tm_messagebox".to_string()],
-            TopicBroadcasterConfig {
-                network: self.network.clone(),
-                ..Default::default()
-            },
-            LookupResolver::new(LookupResolverConfig {
-                network: self.network.clone(),
-                ..Default::default()
-            }),
-        )
-        .map_err(|e| MessageBoxError::Overlay(format!("build broadcaster: {e}")))?;
+        let broadcaster = self.topic_broadcaster().await?;
 
         broadcaster
             .broadcast_beef(signed_bytes)

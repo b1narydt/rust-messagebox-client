@@ -317,6 +317,7 @@ impl RateGate {
         if holds.get(&key).is_none_or(|h| h.until < until) {
             holds.insert(key, Hold { until, tier });
         }
+        crate::client::shrink_map_if_oversized(&mut holds);
     }
 
     /// Wait until `host` is not held. When the hold ends after `deadline`,
@@ -336,13 +337,16 @@ impl RateGate {
                 let now = tokio::time::Instant::now();
                 if hold.until <= now {
                     holds.remove(&key);
+                    crate::client::shrink_map_if_oversized(&mut holds);
                     return Ok(());
                 }
                 hold
             };
             let now = tokio::time::Instant::now();
             if hold.until <= now {
-                self.holds().remove(&key);
+                let mut holds = self.holds();
+                holds.remove(&key);
+                crate::client::shrink_map_if_oversized(&mut holds);
                 return Ok(());
             }
             if hold.until > deadline {
@@ -380,6 +384,119 @@ const MAX_EXPLICIT_ORIGIN_PINS: usize = 32;
 /// Maximum number of automatic per-origin TOFU identity pins stored by [`RelayHttp`].
 const MAX_TOFU_ORIGIN_PINS: usize = 256;
 
+struct PinEntry {
+    key: String,
+    last_used: std::sync::atomic::AtomicU64,
+}
+
+/// Bounded per-origin identity pin map with LRU eviction that never evicts the
+/// client's primary relay origin.
+pub(crate) struct PinStore {
+    entries: std::sync::RwLock<HashMap<String, PinEntry>>,
+    max_entries: usize,
+    primary_origin: Option<String>,
+    clock: std::sync::atomic::AtomicU64,
+}
+
+impl PinStore {
+    pub(crate) fn new(max_entries: usize, primary_origin: Option<String>) -> Self {
+        Self {
+            entries: std::sync::RwLock::new(HashMap::new()),
+            max_entries,
+            primary_origin,
+            clock: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn get(&self, origin: &str) -> Option<String> {
+        let map = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let entry = map.get(origin)?;
+        entry
+            .last_used
+            .store(self.tick(), std::sync::atomic::Ordering::Relaxed);
+        Some(entry.key.clone())
+    }
+
+    pub(crate) fn insert(&self, origin: String, key: String) {
+        let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let now = self.tick();
+        if let Some(existing) = map.get_mut(&origin) {
+            existing.key = key;
+            existing
+                .last_used
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if map.len() >= self.max_entries {
+            let evict = map
+                .iter()
+                .filter(|(k, _)| self.primary_origin.as_deref() != Some(k.as_str()))
+                .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
+                .or_else(|| {
+                    map.iter()
+                        .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = evict {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(
+            origin,
+            PinEntry {
+                key,
+                last_used: std::sync::atomic::AtomicU64::new(now),
+            },
+        );
+    }
+
+    /// Atomically verify an existing pin or record `observed_key` on first contact.
+    pub(crate) fn verify_or_insert(
+        &self,
+        origin: String,
+        observed_key: String,
+    ) -> Result<(), MessageBoxError> {
+        if let Some(pinned) = self.get(&origin) {
+            return check_relay_identity(Some(&pinned), Some(&observed_key));
+        }
+        let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let now = self.tick();
+        if let Some(existing) = map.get(&origin) {
+            existing
+                .last_used
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+            return check_relay_identity(Some(&existing.key), Some(&observed_key));
+        }
+        if map.len() >= self.max_entries {
+            let evict = map
+                .iter()
+                .filter(|(k, _)| self.primary_origin.as_deref() != Some(k.as_str()))
+                .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
+                .or_else(|| {
+                    map.iter()
+                        .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = evict {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(
+            origin,
+            PinEntry {
+                key: observed_key,
+                last_used: std::sync::atomic::AtomicU64::new(now),
+            },
+        );
+        Ok(())
+    }
+}
+
 /// The client's relay HTTP handle. Cheap to clone; background tasks hold one.
 #[derive(Clone)]
 pub(crate) struct RelayHttp {
@@ -388,10 +505,10 @@ pub(crate) struct RelayHttp {
     /// pins and automatic per-origin TOFU pinning.
     expected_server_key: Option<String>,
     /// Explicit per-origin expected relay identity keys (canonical origin → lowercase hex).
-    server_identity_keys_by_host: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    server_identity_keys_by_host: Arc<PinStore>,
     /// Automatic per-origin Trust-On-First-Use (TOFU) identity pins shared across
     /// HTTP and WebSocket connections.
-    tofu_identity_keys_by_host: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    tofu_identity_keys_by_host: Arc<PinStore>,
     /// With a global pin, the client's own host: a request to any other URL is
     /// refused before it is sent.
     pinned_host: Option<String>,
@@ -402,27 +519,45 @@ pub(crate) struct RelayHttp {
 }
 
 impl RelayHttp {
+    #[cfg(test)]
     pub(crate) fn new(
         transport: Arc<dyn HttpTransport>,
         expected_server_key: Option<String>,
     ) -> Self {
+        Self::with_shared_pins(
+            transport,
+            expected_server_key,
+            Arc::new(PinStore::new(MAX_EXPLICIT_ORIGIN_PINS, None)),
+            Arc::new(PinStore::new(MAX_TOFU_ORIGIN_PINS, None)),
+        )
+    }
+
+    pub(crate) fn new_pin_stores(primary_host: &str) -> (Arc<PinStore>, Arc<PinStore>) {
+        let primary_origin = Some(url_origin(primary_host));
+        (
+            Arc::new(PinStore::new(
+                MAX_EXPLICIT_ORIGIN_PINS,
+                primary_origin.clone(),
+            )),
+            Arc::new(PinStore::new(MAX_TOFU_ORIGIN_PINS, primary_origin)),
+        )
+    }
+
+    pub(crate) fn with_shared_pins(
+        transport: Arc<dyn HttpTransport>,
+        expected_server_key: Option<String>,
+        server_identity_keys_by_host: Arc<PinStore>,
+        tofu_identity_keys_by_host: Arc<PinStore>,
+    ) -> Self {
         Self {
             transport,
             expected_server_key,
-            server_identity_keys_by_host: Arc::new(std::sync::RwLock::new(HashMap::new())),
-            tofu_identity_keys_by_host: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            server_identity_keys_by_host,
+            tofu_identity_keys_by_host,
             pinned_host: None,
             rate_gate: RateGate::default(),
             rate_limit_wait: DEFAULT_RATE_LIMIT_WAIT,
         }
-    }
-
-    pub(crate) fn explicit_pins(&self) -> Arc<std::sync::RwLock<HashMap<String, String>>> {
-        self.server_identity_keys_by_host.clone()
-    }
-
-    pub(crate) fn tofu_pins(&self) -> Arc<std::sync::RwLock<HashMap<String, String>>> {
-        self.tofu_identity_keys_by_host.clone()
     }
 
     /// The same handle pinned to the relay at `host` that proves
@@ -441,17 +576,7 @@ impl RelayHttp {
     pub(crate) fn with_server_identity_key_for_host(self, host: &str, server_key: String) -> Self {
         let origin = url_origin(host);
         let key = normalize_identity_key(&server_key);
-        let mut pins = self
-            .server_identity_keys_by_host
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if !pins.contains_key(&origin) && pins.len() >= MAX_EXPLICIT_ORIGIN_PINS {
-            if let Some(evict) = pins.keys().next().cloned() {
-                pins.remove(&evict);
-            }
-        }
-        pins.insert(origin, key);
-        drop(pins);
+        self.server_identity_keys_by_host.insert(origin, key);
         self
     }
 
@@ -464,20 +589,9 @@ impl RelayHttp {
             return Some(global.clone());
         }
         let origin = url_origin(url);
-        if let Some(explicit) = self
-            .server_identity_keys_by_host
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        self.server_identity_keys_by_host
             .get(&origin)
-            .cloned()
-        {
-            return Some(explicit);
-        }
-        self.tofu_identity_keys_by_host
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&origin)
-            .cloned()
+            .or_else(|| self.tofu_identity_keys_by_host.get(&origin))
     }
 
     /// Verify a server's proven identity key for `url` against explicit pins
@@ -498,13 +612,7 @@ impl RelayHttp {
         }
 
         // 2. Explicit per-origin pin takes second precedence.
-        let explicit = self
-            .server_identity_keys_by_host
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&origin)
-            .cloned();
-        if let Some(expected) = explicit {
+        if let Some(expected) = self.server_identity_keys_by_host.get(&origin) {
             return check_relay_identity(Some(&expected), observed_norm.as_deref());
         }
 
@@ -523,32 +631,8 @@ impl RelayHttp {
             ));
         }
 
-        // Fast path: check under read lock.
-        if let Some(pinned) = self
-            .tofu_identity_keys_by_host
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&origin)
-            .cloned()
-        {
-            return check_relay_identity(Some(&pinned), Some(&observed_key));
-        }
-
-        // Slow path: atomically record TOFU pin on first contact.
-        let mut tofu = self
-            .tofu_identity_keys_by_host
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = tofu.get(&origin) {
-            return check_relay_identity(Some(existing), Some(&observed_key));
-        }
-        if tofu.len() >= MAX_TOFU_ORIGIN_PINS {
-            if let Some(evict) = tofu.keys().next().cloned() {
-                tofu.remove(&evict);
-            }
-        }
-        tofu.insert(origin, observed_key);
-        Ok(())
+        self.tofu_identity_keys_by_host
+            .verify_or_insert(origin, observed_key)
     }
 
     /// The same handle with a different rate-limit wait.
@@ -603,6 +687,14 @@ impl RelayHttp {
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<RelayResponse, MessageBoxError> {
+        if self.rate_limit_wait.is_zero() {
+            self.wait_for_rate_limit(host, deadline).await?;
+            let answer = self.fetch_ok(url, "POST", Some(body)).await;
+            if let Err(ref refused @ MessageBoxError::RateLimited(_)) = answer {
+                self.hold_for_rate_limit(host, refused);
+            }
+            return answer;
+        }
         loop {
             self.wait_for_rate_limit(host, deadline).await?;
             match self.fetch_ok(url, "POST", Some(body.clone())).await {

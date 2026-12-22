@@ -70,7 +70,7 @@ pub mod types;
 pub mod websocket;
 
 pub use adapter::RemittanceAdapter;
-pub use client::{AckState, MessageBoxClient};
+pub use client::{AckState, MessageBoxClient, SubscriptionHandle};
 pub use delivery::DeliveryMode;
 pub use error::{
     MessageBoxError, RateLimitedError, RelayError, RelayHostRefusedError,

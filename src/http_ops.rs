@@ -95,8 +95,8 @@ const MAX_LIST_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// HTTP JSON request ceiling. Apply it before nested JSON parsing so a hostile
 /// stored body cannot trigger an unbounded parse tree or a second retained copy.
 /// Oversized bodies are represented by a bounded marker.
-const MAX_LIST_MESSAGE_BODY_BYTES: usize = MAX_MESSAGE_BODY_BYTES;
-const OVERSIZED_MESSAGE_BODY: &str = "[Message body exceeds the 4 MiB processing limit]";
+pub(crate) const MAX_LIST_MESSAGE_BODY_BYTES: usize = MAX_MESSAGE_BODY_BYTES;
+pub(crate) const OVERSIZED_MESSAGE_BODY: &str = "[Message body exceeds the 4 MiB processing limit]";
 
 #[derive(serde::Deserialize)]
 struct ListStatusProjection<'a> {
@@ -1875,21 +1875,35 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 /// live message before it stores it.
 const ACK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Acknowledges a repeat of an acknowledged id on `host`, once. Not found
+/// Acknowledges a batch of repeated acknowledged ids on `host`, once. Not found
 /// means the row is gone, or is not stored yet; the poll lists a stored row
 /// again and this runs again, so it is not retried.
-pub(crate) async fn reacknowledge_on_host(http: &RelayHttp, host: &str, message_id: String) {
-    let ids = [message_id];
-    match acknowledge_on_host_within(http, host, &ids, std::time::Duration::ZERO).await {
+pub(crate) async fn reacknowledge_batch_on_host(
+    http: &RelayHttp,
+    host: &str,
+    message_ids: &[String],
+) {
+    if message_ids.is_empty() {
+        return;
+    }
+    match acknowledge_on_host_within(http, host, message_ids, std::time::Duration::ZERO).await {
         Ok(()) => {}
         Err(MessageBoxError::Relay(err))
             if err.status == 400 && err.code == "ERR_INVALID_ACKNOWLEDGMENT" => {}
         Err(e) => tracing::warn!(
-            message_id = %ids[0],
+            count = message_ids.len(),
+            first_message_id = %message_ids[0],
             error = %e,
-            "could not acknowledge a repeat of an acknowledged message"
+            "could not acknowledge repeated acknowledged message(s)"
         ),
     }
+}
+
+/// Acknowledges a repeat of an acknowledged id on `host`, once.
+#[cfg(test)]
+pub(crate) async fn reacknowledge_on_host(http: &RelayHttp, host: &str, message_id: String) {
+    let ids = [message_id];
+    reacknowledge_batch_on_host(http, host, &ids).await;
 }
 
 /// Acknowledges `message_ids` on `host`, retrying `ERR_INVALID_ACKNOWLEDGMENT`

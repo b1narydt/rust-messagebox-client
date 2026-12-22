@@ -22,10 +22,11 @@
 //! is exactly as the server emitted it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
 
 use authsocket::client::AuthSocketClient;
 /// Answers a relay's certificate request during the WebSocket handshake:
@@ -43,7 +44,7 @@ use crate::types::{AuthenticatedPeerMessage, ServerPeerMessage, SocketOptions, W
 const MAX_CONCURRENT_ROOM_JOINS: usize = 16;
 
 /// Bounded capacity for inbound room delivery events (`sendMessage-*`).
-const ROOM_EVENT_QUEUE_CAPACITY: usize = 256;
+const ROOM_EVENT_QUEUE_CAPACITY: usize = 64;
 
 /// Bounded capacity for inbound control/ack events (`sendMessageAck-*`,
 /// `messageFailed`, `joinFailed`, `joinedRoom`, and close drain).
@@ -53,11 +54,16 @@ const CONTROL_EVENT_QUEUE_CAPACITY: usize = 128;
 /// dispatching to subscribers before tearing down local state.
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Maximum time non-blocking Drop teardown waits for `AuthSocketClient::disconnect`.
+const DROP_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Subscriber callback invoked for each message delivered to a room.
 pub(crate) type SubscriptionCallback = Arc<dyn Fn(AuthenticatedPeerMessage) + Send + Sync>;
 
-/// Subscriber callback map: event key → ordered list of message handlers.
-type SubscriptionMap = Arc<Mutex<HashMap<String, Vec<SubscriptionCallback>>>>;
+/// Subscriber callback map: event key → ordered list of `(sub_id, callback)` pairs.
+/// Uses `std::sync::Mutex` (never held across `.await`) so unsubscribe and Drop
+/// teardown execute synchronously without spawning tasks.
+type SubscriptionMap = Arc<std::sync::Mutex<HashMap<String, Vec<(u64, SubscriptionCallback)>>>>;
 
 /// Callback invoked when the relay emits `joinFailed` for a room.
 pub(crate) type JoinFailedCallback = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
@@ -172,6 +178,42 @@ pub(crate) fn lock_waiters(waiters: &PendingAcks) -> std::sync::MutexGuard<'_, A
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn lock_subscriptions(
+    subscriptions: &SubscriptionMap,
+) -> std::sync::MutexGuard<'_, HashMap<String, Vec<(u64, SubscriptionCallback)>>> {
+    subscriptions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Spawn a bounded non-blocking disconnect of an `AuthSocketClient` when called
+/// from a synchronous `Drop` path. Prevents zombie TCP connections, orphaned
+/// Socket.IO/watchdog tasks, and stale server room membership when a client or
+/// socket is dropped without awaiting `disconnect()`.
+fn spawn_disconnect_nonblocking(ws: Arc<AuthSocketClient>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(DROP_DISCONNECT_TIMEOUT, ws.disconnect()).await;
+        });
+    }
+}
+
+/// RAII guard covering the window between `AuthSocketClient::connect*` and
+/// returning `MessageBoxWebSocket` in `open()`. If the future is cancelled
+/// mid-setup (e.g. during `set_fallback`), the freshly opened socket is
+/// disconnected instead of leaking.
+struct DisconnectOnDrop {
+    ws: Option<Arc<AuthSocketClient>>,
+}
+
+impl Drop for DisconnectOnDrop {
+    fn drop(&mut self) {
+        if let Some(ws) = self.ws.take() {
+            spawn_disconnect_nonblocking(ws);
+        }
+    }
+}
+
 /// Invoke a subscriber callback with panic isolation so a buggy application
 /// handler cannot terminate the WebSocket dispatcher task.
 fn invoke_subscription_callback(cb: &SubscriptionCallback, msg: AuthenticatedPeerMessage) {
@@ -199,9 +241,12 @@ async fn dispatch_room_message<W: WalletInterface>(
     let Ok(server_msg) = serde_json::from_value::<ServerPeerMessage>(data) else {
         return;
     };
-    let callbacks = {
-        let guard = subscriptions.lock().await;
-        guard.get(event_name).cloned().unwrap_or_default()
+    let callbacks: Vec<SubscriptionCallback> = {
+        let guard = lock_subscriptions(subscriptions);
+        guard
+            .get(event_name)
+            .map(|list| list.iter().map(|(_, cb)| cb.clone()).collect())
+            .unwrap_or_default()
     };
     if callbacks.is_empty() {
         return;
@@ -223,8 +268,11 @@ async fn dispatch_room_message<W: WalletInterface>(
         body: outcome.into_body(),
         authenticated_decrypt,
     };
-    for cb in callbacks {
-        invoke_subscription_callback(&cb, delivered.clone());
+    if let Some((last, rest)) = callbacks.split_last() {
+        for cb in rest {
+            invoke_subscription_callback(cb, delivered.clone());
+        }
+        invoke_subscription_callback(last, delivered);
     }
 }
 
@@ -299,9 +347,15 @@ fn extract_room_event(data: &serde_json::Value) -> Option<(String, Option<String
 /// BRC-103 client plus the MessageBox application routing.
 pub struct MessageBoxWebSocket {
     /// The shared authenticated Socket.IO client (authsocket crate).
-    ws: AuthSocketClient,
-    /// Map of event key (e.g. "sendMessage-{roomId}") to subscriber callbacks.
+    /// Wrapped in `Mutex<Option<Arc<_>>>` so `close()` and `Drop` can take
+    /// ownership once and tear down the underlying transport cleanly.
+    ws: std::sync::Mutex<Option<Arc<AuthSocketClient>>>,
+    /// Cached server identity key captured during the BRC-103 handshake.
+    server_identity_key: String,
+    /// Map of event key (e.g. "sendMessage-{roomId}") to `(sub_id, callback)` entries.
     subscriptions: SubscriptionMap,
+    /// Local ID generator for standalone `subscribe()` calls.
+    next_sub_id: AtomicU64,
     /// Live sends waiting for the relay's answer.
     pending_acks: PendingAcks,
     /// Rooms tracked locally so `leave_room` can clear subscriptions.
@@ -312,20 +366,15 @@ pub struct MessageBoxWebSocket {
     control_tx: mpsc::Sender<ControlItem>,
     /// Background dispatcher task handle, aborted on close and Drop.
     dispatcher_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Optional notify woken whenever this socket closes, errors, or drops.
+    on_disconnect: Option<Arc<Notify>>,
     /// The URL this socket was opened to.
     url: String,
 }
 
 impl Drop for MessageBoxWebSocket {
     fn drop(&mut self) {
-        if let Some(handle) = self
-            .dispatcher_handle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            handle.abort();
-        }
+        self.teardown_nonblocking();
     }
 }
 
@@ -344,7 +393,17 @@ impl MessageBoxWebSocket {
     where
         W: WalletInterface + Clone + Send + Sync + 'static,
     {
-        Self::open(url, identity_key, wallet, originator, None, None, None).await
+        Self::open(
+            url,
+            identity_key,
+            wallet,
+            originator,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`connect`](Self::connect), answering the relay's certificate request
@@ -367,6 +426,7 @@ impl MessageBoxWebSocket {
             wallet,
             originator,
             Some(provider),
+            None,
             None,
             None,
         )
@@ -392,13 +452,15 @@ impl MessageBoxWebSocket {
             None,
             Some(options),
             None,
+            None,
         )
         .await
     }
 
     /// Internal opener accepting optional certificate provider, socket options,
-    /// and a `joinFailed` listener so `MessageBoxClient` can keep room state
-    /// and `LiveStatus` synchronized when the relay refuses a room join.
+    /// `joinFailed` listener, and disconnect notifier so `MessageBoxClient` can
+    /// keep room state, `LiveStatus`, and the reconnect supervisor synchronized.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open<W>(
         url: &str,
         identity_key: &str,
@@ -407,6 +469,7 @@ impl MessageBoxWebSocket {
         provider: Option<CertificateProvider>,
         options: Option<SocketOptions>,
         on_join_failed: Option<JoinFailedCallback>,
+        on_disconnect: Option<Arc<Notify>>,
     ) -> Result<Self, MessageBoxError>
     where
         W: WalletInterface + Clone + Send + Sync + 'static,
@@ -416,7 +479,7 @@ impl MessageBoxWebSocket {
             None => None,
         };
 
-        let ws = match (provider, auth_opts) {
+        let raw_ws = match (provider, auth_opts) {
             (Some(provider), Some(auth_opts)) => {
                 AuthSocketClient::connect_with_certificate_provider_and_options(
                     url,
@@ -444,7 +507,15 @@ impl MessageBoxWebSocket {
         }
         .map_err(|e| MessageBoxError::WebSocket(e.to_string()))?;
 
-        let subscriptions: SubscriptionMap = Arc::new(Mutex::new(HashMap::new()));
+        let server_identity_key = raw_ws.server_identity_key().to_string();
+        let ws = Arc::new(raw_ws);
+        // If this future is cancelled before `Self` is returned, ensure the
+        // connected `AuthSocketClient` is disconnected instead of leaking.
+        let mut connect_guard = DisconnectOnDrop {
+            ws: Some(ws.clone()),
+        };
+
+        let subscriptions: SubscriptionMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let pending_acks: PendingAcks = Arc::default();
         let joined_rooms: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
@@ -489,6 +560,7 @@ impl MessageBoxWebSocket {
             let joined_rooms = joined_rooms.clone();
             let wallet = wallet.clone();
             let originator = originator.clone();
+            let on_disconnect = on_disconnect.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -503,9 +575,17 @@ impl MessageBoxWebSocket {
                                                 reason = reason.as_deref().unwrap_or("unspecified"),
                                                 "relay refused room join"
                                             );
-                                            joined_rooms.lock().await.remove(&room_id);
+                                            {
+                                                let mut rooms = joined_rooms.lock().await;
+                                                rooms.remove(&room_id);
+                                                crate::client::shrink_set_if_oversized(&mut rooms);
+                                            }
                                             let event_key = format!("sendMessage-{room_id}");
-                                            subscriptions.lock().await.remove(&event_key);
+                                            {
+                                                let mut subs = lock_subscriptions(&subscriptions);
+                                                subs.remove(&event_key);
+                                                crate::client::shrink_map_if_oversized(&mut subs);
+                                            }
                                             if let Some(ref cb) = on_join_failed {
                                                 let _ = std::panic::catch_unwind(
                                                     std::panic::AssertUnwindSafe(|| {
@@ -556,19 +636,81 @@ impl MessageBoxWebSocket {
                         }
                     }
                 }
+                if let Some(ref notify) = on_disconnect {
+                    notify.notify_one();
+                }
             })
         };
 
+        // Ownership is now transferred to `Self`; disarm the cancellation guard.
+        let ws = connect_guard.ws.take();
+
         Ok(Self {
-            ws,
+            ws: std::sync::Mutex::new(ws),
+            server_identity_key,
             subscriptions,
+            next_sub_id: AtomicU64::new(1 << 62),
             pending_acks,
             joined_rooms,
             join_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ROOM_JOINS)),
             control_tx,
             dispatcher_handle: std::sync::Mutex::new(Some(dispatcher_handle)),
+            on_disconnect,
             url: url.to_string(),
         })
+    }
+
+    fn current_ws(&self) -> Option<Arc<AuthSocketClient>> {
+        self.ws
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .cloned()
+    }
+
+    fn take_ws(&self) -> Option<Arc<AuthSocketClient>> {
+        self.ws.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    fn notify_disconnect(&self) {
+        if let Some(ref notify) = self.on_disconnect {
+            notify.notify_one();
+        }
+    }
+
+    /// Synchronous, non-blocking teardown invoked from `Drop` (both
+    /// [`MessageBoxWebSocket::drop`] and [`crate::MessageBoxClient::drop`]).
+    ///
+    /// Aborts the dispatcher task, fails all pending outbound live-send acks,
+    /// clears local subscription and room maps (releasing callback closures
+    /// immediately), and schedules a bounded `AuthSocketClient::disconnect()`
+    /// on the active Tokio runtime so the underlying TCP connection and
+    /// authsocket background tasks terminate promptly.
+    pub(crate) fn teardown_nonblocking(&self) {
+        if let Some(handle) = self
+            .dispatcher_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        lock_waiters(&self.pending_acks).fail_all(|| {
+            MessageBoxError::WebSocket("websocket dropped before the relay answered".to_string())
+        });
+        {
+            let mut subs = lock_subscriptions(&self.subscriptions);
+            subs.clear();
+            subs.shrink_to(0);
+        }
+        if let Ok(mut rooms) = self.joined_rooms.try_lock() {
+            rooms.clear();
+            rooms.shrink_to(0);
+        }
+        if let Some(ws) = self.take_ws() {
+            spawn_disconnect_nonblocking(ws);
+        }
+        self.notify_disconnect();
     }
 
     /// The URL this socket was opened to: the relay whose rate budget its
@@ -579,18 +721,19 @@ impl MessageBoxWebSocket {
 
     /// Return true if the connection is currently authenticated.
     pub fn is_connected(&self) -> bool {
-        self.ws.is_connected()
+        self.current_ws().is_some_and(|ws| ws.is_connected())
     }
 
     /// Milliseconds since the last inbound frame of any kind (the read-deadline
     /// tracker used for half-open detection).
     pub fn ms_since_last_inbound(&self) -> u64 {
-        self.ws.ms_since_last_inbound()
+        self.current_ws()
+            .map_or(u64::MAX, |ws| ws.ms_since_last_inbound())
     }
 
     /// Return the server's BRC-103 identity key captured during the handshake.
     pub fn server_identity_key(&self) -> &str {
-        self.ws.server_identity_key()
+        &self.server_identity_key
     }
 
     /// Join a Socket.IO room (idempotent — no-op if already joined).
@@ -615,10 +758,14 @@ impl MessageBoxWebSocket {
                 return Ok(());
             }
         }
-        self.ws
-            .join_room(room_id)
-            .await
-            .map_err(|e| MessageBoxError::WebSocket(e.to_string()))?;
+        let Some(ws) = self.current_ws() else {
+            self.notify_disconnect();
+            return Err(MessageBoxError::WebSocket("socket closed".to_string()));
+        };
+        if let Err(e) = ws.join_room(room_id).await {
+            self.notify_disconnect();
+            return Err(MessageBoxError::WebSocket(e.to_string()));
+        }
         self.joined_rooms.lock().await.insert(room_id.to_string());
         Ok(())
     }
@@ -628,13 +775,20 @@ impl MessageBoxWebSocket {
     /// Local subscription state is torn down unconditionally before the wire
     /// emit, so a dead socket cannot leave a stale subscription behind.
     pub async fn leave_room(&self, room_id: &str) -> Result<(), MessageBoxError> {
-        self.joined_rooms.lock().await.remove(room_id);
+        {
+            let mut rooms = self.joined_rooms.lock().await;
+            rooms.remove(room_id);
+            crate::client::shrink_set_if_oversized(&mut rooms);
+        }
         let event_key = format!("sendMessage-{room_id}");
-        self.subscriptions.lock().await.remove(&event_key);
-        self.ws
-            .leave_room(room_id)
-            .await
-            .map_err(|e| MessageBoxError::WebSocket(e.to_string()))
+        self.remove_room_subscriptions(&event_key);
+        let Some(ws) = self.current_ws() else {
+            return Ok(());
+        };
+        ws.leave_room(room_id).await.map_err(|e| {
+            self.notify_disconnect();
+            MessageBoxError::WebSocket(e.to_string())
+        })
     }
 
     /// Register a callback for incoming messages on a given event key.
@@ -642,12 +796,62 @@ impl MessageBoxWebSocket {
     /// Multiple subscribers may register on the same `event_key`; every
     /// incoming message is fanned out to all registered callbacks in order.
     pub async fn subscribe(&self, event_key: String, callback: SubscriptionCallback) {
-        self.subscriptions
-            .lock()
-            .await
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        self.subscribe_with_id(event_key, sub_id, callback);
+    }
+
+    /// Register a callback under an explicit subscription ID (used by
+    /// `MessageBoxClient` to support per-listener unsubscribe).
+    pub(crate) fn subscribe_with_id(
+        &self,
+        event_key: String,
+        sub_id: u64,
+        callback: SubscriptionCallback,
+    ) {
+        lock_subscriptions(&self.subscriptions)
             .entry(event_key)
             .or_default()
-            .push(callback);
+            .push((sub_id, callback));
+    }
+
+    /// Remove one callback by ID from `event_key`. Returns `true` if no
+    /// callbacks remain for that event key.
+    pub(crate) fn unsubscribe_by_id(&self, event_key: &str, sub_id: u64) -> bool {
+        let mut subs = lock_subscriptions(&self.subscriptions);
+        let mut became_empty = false;
+        if let Some(list) = subs.get_mut(event_key) {
+            list.retain(|(id, _)| *id != sub_id);
+            if list.is_empty() {
+                subs.remove(event_key);
+                crate::client::shrink_map_if_oversized(&mut subs);
+                became_empty = true;
+            } else {
+                crate::client::shrink_vec_if_oversized(list);
+            }
+        }
+        became_empty
+    }
+
+    /// Replace all callbacks registered on `event_key` atomically.
+    pub(crate) fn replace_room_subscriptions(
+        &self,
+        event_key: String,
+        callbacks: Vec<(u64, SubscriptionCallback)>,
+    ) {
+        let mut subs = lock_subscriptions(&self.subscriptions);
+        if callbacks.is_empty() {
+            subs.remove(&event_key);
+            crate::client::shrink_map_if_oversized(&mut subs);
+        } else {
+            subs.insert(event_key, callbacks);
+        }
+    }
+
+    /// Remove all callbacks registered on `event_key`.
+    pub(crate) fn remove_room_subscriptions(&self, event_key: &str) {
+        let mut subs = lock_subscriptions(&self.subscriptions);
+        subs.remove(event_key);
+        crate::client::shrink_map_if_oversized(&mut subs);
     }
 
     /// Emit a sendMessage event and return the waiter for the relay's answer.
@@ -662,11 +866,15 @@ impl MessageBoxWebSocket {
     ) -> Result<LiveSendAck, MessageBoxError> {
         let payload = serde_json::to_value(data)?;
         let ack = LiveSendAck::register(&self.pending_acks, &data.message.message_id);
+        let Some(ws) = self.current_ws() else {
+            self.notify_disconnect();
+            return Err(MessageBoxError::WebSocket("socket closed".to_string()));
+        };
         // On error `ack` drops here and withdraws its own waiter.
-        self.ws
-            .emit("sendMessage", &payload)
-            .await
-            .map_err(|e| MessageBoxError::WebSocket(e.to_string()))?;
+        if let Err(e) = ws.emit("sendMessage", &payload).await {
+            self.notify_disconnect();
+            return Err(MessageBoxError::WebSocket(e.to_string()));
+        }
         Ok(ack)
     }
 
@@ -680,11 +888,13 @@ impl MessageBoxWebSocket {
     /// the relay's answer with `why`.
     pub(crate) async fn close(&self, why: &str) -> Result<(), MessageBoxError> {
         // 1. Stop new network events first.
-        let disconnect_result = self
-            .ws
-            .disconnect()
-            .await
-            .map_err(|e| MessageBoxError::WebSocket(e.to_string()));
+        let disconnect_result = match self.take_ws() {
+            Some(ws) => ws
+                .disconnect()
+                .await
+                .map_err(|e| MessageBoxError::WebSocket(e.to_string())),
+            None => Ok(()),
+        };
         // 2. Fail any pending outbound live sends immediately.
         lock_waiters(&self.pending_acks).fail_all(|| MessageBoxError::WebSocket(why.to_string()));
         // 3. Flush already-queued inbound frames to subscribers before tearing
@@ -709,8 +919,17 @@ impl MessageBoxWebSocket {
         {
             handle.abort();
         }
-        self.subscriptions.lock().await.clear();
-        self.joined_rooms.lock().await.clear();
+        {
+            let mut subs = lock_subscriptions(&self.subscriptions);
+            subs.clear();
+            subs.shrink_to(0);
+        }
+        {
+            let mut rooms = self.joined_rooms.lock().await;
+            rooms.clear();
+            rooms.shrink_to(0);
+        }
+        self.notify_disconnect();
         disconnect_result
     }
 }

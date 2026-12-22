@@ -191,6 +191,23 @@ impl Relay {
         tokio::time::sleep(SETTLE).await;
         self.sends.try_recv().ok()
     }
+
+    /// Push a signed `sendMessage-{room}` event to every socket currently
+    /// admitted to `room`.
+    async fn push_to_room(&self, room: &str, message_id: &str, sender: &str, body: &str) {
+        let payload = json!({
+            "messageId": message_id,
+            "sender": sender,
+            "body": body,
+        });
+        let event = format!("sendMessage-{room}");
+        let members = self.core.room_members(room);
+        for socket in self.io.sockets().expect("sockets") {
+            if members.contains(&socket.id.to_string()) {
+                emit_signed_to_socket(&socket, &self.core, &event, &payload).await;
+            }
+        }
+    }
 }
 
 /// A client pinned to another key refuses the relay that proves `SERVER_KEY`
@@ -935,4 +952,318 @@ async fn membership_certificate(
         .await
         .expect("create verifier keyring");
     VerifiableCertificate::new(master.certificate, keyring)
+}
+
+// ---------------------------------------------------------------------------
+// Memory-leak & lifecycle regression tests (F-01, F-05, F-06, F-07)
+// ---------------------------------------------------------------------------
+
+/// F-01: Dropping `MessageBoxClient` WITHOUT calling `disconnect_web_socket()`
+/// tears down the live `MessageBoxWebSocket`, reclaims user callbacks, and
+/// closes the underlying Socket.IO session on the relay.
+#[tokio::test]
+async fn bare_drop_reclaims_callbacks_and_disconnects_relay() {
+    let relay = Relay::boot(AuthSocketServer::new()).await;
+    let room = format!("{}-inbox", identity_of(CLIENT_KEY).await);
+
+    let sub_probe = Arc::new(());
+    let sub_weak = Arc::downgrade(&sub_probe);
+    let status_probe = Arc::new(());
+    let status_weak = Arc::downgrade(&status_probe);
+
+    let c = client(&relay.url)
+        .with_transport(ScriptedTransport::new())
+        .with_poll_interval(Duration::from_secs(60))
+        .with_on_live_status(Arc::new(move |_| {
+            let _keep = &status_probe;
+        }));
+
+    let handle = within(c.listen_for_live_messages_scoped(
+        "inbox",
+        Arc::new(move |_| {
+            let _keep = &sub_probe;
+        }),
+        None,
+    ))
+    .await
+    .expect("listen");
+    // Detach so cleanup must come strictly from dropping the client, not the handle.
+    handle.detach();
+    relay.wait_for_member(&room).await;
+
+    // Bare drop — no `disconnect_web_socket()` call!
+    drop(c);
+
+    within(async {
+        while sub_weak.strong_count() > 0
+            || status_weak.strong_count() > 0
+            || !relay.io.sockets().expect("sockets").is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    assert_eq!(sub_weak.strong_count(), 0, "subscription callback leaked");
+    assert_eq!(status_weak.strong_count(), 0, "status callback leaked");
+    assert!(
+        relay.io.sockets().expect("sockets").is_empty(),
+        "relay socket remained open after client drop"
+    );
+}
+
+/// F-01: Dropping a client with a pending live send fails the pending waiter
+/// immediately via `MessageBoxWebSocket::Drop` instead of waiting for timeout.
+#[tokio::test]
+async fn dropping_websocket_fails_pending_live_send_immediately() {
+    let mut relay = Relay::boot_answering(AuthSocketServer::new(), Answer::Silent).await;
+    let sender = client(&relay.url);
+    within(sender.initialize_connection(None))
+        .await
+        .expect("socket");
+    let recipient = identity_of(OTHER_KEY).await;
+    let data = WsSendMessageData {
+        room_id: format!("{recipient}-inbox"),
+        message: WsSendMessagePayload {
+            message_id: "id-drop".to_string(),
+            recipient,
+            body: "hello".to_string(),
+        },
+    };
+    let pending = {
+        let guard = sender.ws_state.lock().await;
+        let ws = guard.as_ref().expect("socket");
+        within(ws.emit_send_message(&data)).await.expect("emitted")
+    };
+    assert!(
+        relay.settled_send().await.is_some(),
+        "the relay got the send"
+    );
+
+    // Drop the client directly without calling disconnect_web_socket().
+    drop(sender);
+
+    let outcome = pending.wait(Duration::from_secs(2)).await;
+    assert!(
+        matches!(&outcome, Err(MessageBoxError::WebSocket(why)) if why.contains("dropped")),
+        "expected immediate drop failure, got {outcome:?}"
+    );
+}
+
+/// F-05: Removing a subscription while `reconnect_ws` is in flight must not
+/// resurrect the room or its callback on the newly installed socket.
+#[tokio::test]
+async fn leave_room_during_reconnect_does_not_resurrect_subscription() {
+    let relay = Relay::boot(AuthSocketServer::new()).await;
+    let room = format!("{}-inbox", identity_of(CLIENT_KEY).await);
+    let c = client(&relay.url)
+        .with_transport(ScriptedTransport::new())
+        .with_poll_interval(Duration::from_secs(60));
+
+    let handle = within(c.listen_for_live_messages_scoped("inbox", Arc::new(|_| {}), None))
+        .await
+        .expect("listen");
+    relay.wait_for_member(&room).await;
+
+    // Drop the socket from the server side and stop the auto-supervisor so we
+    // drive `reconnect_ws` deterministically against a concurrent unsubscribe.
+    if let Some(sup) = super::lock_ids(&c.reconnect_supervisor).take() {
+        sup.abort();
+    }
+    relay.io.disconnect().expect("drop socket");
+    within(async {
+        while c.is_ws_connected().await == Some(true) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    let dial = c.ws_dial(None).await.expect("dial");
+    // Drop the subscription handle right as reconnect runs.
+    let reconnect_fut = reconnect_ws(
+        &c.ws_state,
+        &c.subscriptions,
+        &c.joined_rooms,
+        &c.on_live_status,
+        &c.ws_connections,
+        &c.ws_dial_lock,
+        &c.reconnect_active,
+        &dial,
+        true,
+    );
+    drop(handle);
+    within(reconnect_fut).await.expect("reconnect");
+    tokio::time::sleep(SETTLE).await;
+
+    assert!(
+        !super::lock_ids(&c.subscriptions).contains_key(&room),
+        "subscription must not be resurrected"
+    );
+    assert!(
+        !super::lock_ids(&c.joined_rooms).contains(&room),
+        "joined_rooms must not resurrect left room"
+    );
+    assert!(
+        relay.core.room_members(&room).is_empty(),
+        "relay must not hold membership in a left room"
+    );
+    c.disconnect_web_socket().await.expect("disconnect");
+}
+
+/// F-06: Two scoped listeners on the same room receive messages independently;
+/// dropping the first stops only the first and reclaims its closure while the
+/// second keeps receiving; dropping the second cleans up the room, poll task,
+/// and reconnect supervisor.
+#[tokio::test]
+async fn subscription_handle_unsubscribes_individually_and_cleans_up_last() {
+    let relay = Relay::boot(AuthSocketServer::new()).await;
+    let room = format!("{}-inbox", identity_of(CLIENT_KEY).await);
+    let sender_key = identity_of(OTHER_KEY).await;
+
+    let c = client(&relay.url)
+        .with_transport(ScriptedTransport::new())
+        .with_poll_interval(Duration::from_secs(60));
+
+    let (tx1, mut rx1) = mpsc::unbounded_channel::<String>();
+    let (tx2, mut rx2) = mpsc::unbounded_channel::<String>();
+    let probe1 = Arc::new(());
+    let weak1 = Arc::downgrade(&probe1);
+    let probe2 = Arc::new(());
+    let weak2 = Arc::downgrade(&probe2);
+
+    let h1 = within(c.listen_for_live_messages_scoped(
+        "inbox",
+        Arc::new(move |msg| {
+            let _keep = &probe1;
+            let _ = tx1.send(msg.body);
+        }),
+        None,
+    ))
+    .await
+    .expect("listen 1");
+
+    let h2 = within(c.listen_for_live_messages_scoped(
+        "inbox",
+        Arc::new(move |msg| {
+            let _keep = &probe2;
+            let _ = tx2.send(msg.body);
+        }),
+        None,
+    ))
+    .await
+    .expect("listen 2");
+
+    relay.wait_for_member(&room).await;
+
+    // First message must reach both subscribers.
+    relay
+        .push_to_room(&room, "m1", &sender_key, "hello-1")
+        .await;
+    assert_eq!(within(rx1.recv()).await.as_deref(), Some("hello-1"));
+    assert_eq!(within(rx2.recv()).await.as_deref(), Some("hello-1"));
+
+    // Unsubscribe listener 1 only.
+    h1.unsubscribe();
+    within(async {
+        while weak1.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(weak1.strong_count(), 0, "listener 1 closure must be freed");
+    assert!(
+        c.get_joined_rooms().contains(&room),
+        "room must stay joined while listener 2 is active"
+    );
+
+    // Second message must reach listener 2 only.
+    relay
+        .push_to_room(&room, "m2", &sender_key, "hello-2")
+        .await;
+    assert_eq!(within(rx2.recv()).await.as_deref(), Some("hello-2"));
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        rx1.try_recv().is_err(),
+        "unsubscribed listener 1 must not receive m2"
+    );
+
+    // Unsubscribe the last listener: cleans up room, poll tasks, and supervisor.
+    h2.unsubscribe_async().await.expect("unsubscribe last");
+    within(async {
+        while weak2.strong_count() > 0
+            || !super::lock_ids(&c.subscriptions).is_empty()
+            || !super::lock_ids(&c.poll_tasks).is_empty()
+            || super::lock_ids(&c.reconnect_supervisor)
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(weak2.strong_count(), 0, "listener 2 closure must be freed");
+    assert!(c.get_joined_rooms().is_empty());
+    assert!(super::lock_ids(&c.poll_tasks).is_empty());
+
+    c.disconnect_web_socket().await.expect("disconnect");
+}
+
+/// F-06: `subscribe_live_messages` delivers live messages over a bounded channel
+/// and cleans up cleanly when the handle is dropped.
+#[tokio::test]
+async fn subscribe_live_messages_streams_and_stops_on_drop() {
+    let relay = Relay::boot(AuthSocketServer::new()).await;
+    let room = format!("{}-inbox", identity_of(CLIENT_KEY).await);
+    let sender_key = identity_of(OTHER_KEY).await;
+
+    let c = client(&relay.url)
+        .with_transport(ScriptedTransport::new())
+        .with_poll_interval(Duration::from_secs(60));
+
+    let (handle, mut rx) = within(c.subscribe_live_messages("inbox", 8, None))
+        .await
+        .expect("subscribe");
+    relay.wait_for_member(&room).await;
+
+    relay
+        .push_to_room(&room, "stream-1", &sender_key, "ping")
+        .await;
+    let msg = within(rx.recv()).await.expect("received message");
+    assert_eq!(msg.message_id, "stream-1");
+    assert_eq!(msg.body, "ping");
+
+    drop(handle);
+    drop(rx);
+
+    assert!(super::lock_ids(&c.subscriptions).is_empty());
+    assert!(super::lock_ids(&c.poll_tasks).is_empty());
+    c.disconnect_web_socket().await.expect("disconnect");
+}
+
+/// F-07: A send-only client (no active subscriptions) must NOT spawn the
+/// background `reconnect_supervisor` task.
+#[tokio::test]
+async fn send_only_client_spawns_no_reconnect_supervisor() {
+    let relay = Relay::boot(AuthSocketServer::new()).await;
+    let recipient = identity_of(OTHER_KEY).await;
+    let sender = client(&relay.url);
+
+    let mode = within(sender.send_live_message(
+        &recipient,
+        "inbox",
+        "hello",
+        true,
+        false,
+        Some("send-only-1"),
+        Some(&relay.url),
+    ))
+    .await
+    .expect("live send");
+    assert!(matches!(mode, DeliveryMode::Live { .. }), "{mode:?}");
+    assert!(
+        super::lock_ids(&sender.reconnect_supervisor).is_none(),
+        "send-only client must not spawn an idle reconnect supervisor"
+    );
+
+    sender.disconnect_web_socket().await.expect("disconnect");
 }

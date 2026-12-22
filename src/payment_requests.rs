@@ -655,6 +655,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
         let my_identity_key = self.get_identity_key().await?;
+        let room_id = format!("{my_identity_key}-{PAYMENT_REQUESTS_MESSAGEBOX}");
         let wallet = self.wallet().clone();
         let originator = self.originator().map(str::to_string);
 
@@ -708,7 +709,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             return Err(err);
         }
 
-        self.register_live_request_task(handle);
+        self.register_live_request_task(room_id, handle);
         Ok(())
     }
 

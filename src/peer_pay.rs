@@ -107,10 +107,9 @@ impl PaymentMutationGuard {
 
 impl Drop for PaymentMutationGuard {
     fn drop(&mut self) {
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
+        crate::client::shrink_set_if_oversized(&mut active);
     }
 }
 

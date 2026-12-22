@@ -1751,8 +1751,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 let current_target = lock_ids(&self.ws_target_host).clone();
                 if !crate::transport::same_host(&current_target, &target_host) {
                     return Err(MessageBoxError::WebSocket(format!(
-                        "WebSocket session has active rooms on {} (cannot switch target to {}); leave rooms or disconnect first",
-                        current_target, target_host
+                        "WebSocket session has active rooms on {current_target} (cannot switch target to {target_host}); leave rooms or disconnect first"
                     )));
                 }
             }

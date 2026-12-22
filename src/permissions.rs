@@ -32,6 +32,25 @@ struct QuoteBody {
     delivery_fee: i64,
 }
 
+/// Build a normalized endpoint URL with properly percent-encoded query parameters.
+pub(crate) fn build_query_url(
+    base_host: &str,
+    path: &str,
+    params: &[(&str, &str)],
+) -> Result<String, MessageBoxError> {
+    let endpoint = crate::host::message_box_endpoint(base_host, path)?;
+    let mut url = url::Url::parse(&endpoint).map_err(|e| {
+        MessageBoxError::Validation(format!("invalid endpoint URL `{endpoint}`: {e}"))
+    })?;
+    if !params.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in params {
+            pairs.append_pair(k, v);
+        }
+    }
+    Ok(url.into())
+}
+
 // ---------------------------------------------------------------------------
 // Permission and notification methods
 // ---------------------------------------------------------------------------
@@ -47,8 +66,14 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
         let base = self.assert_initialized(override_host).await?;
+        if params.recipient_fee < -1 {
+            return Err(MessageBoxError::Validation(format!(
+                "recipient_fee must be -1 (block) or >= 0, got {}",
+                params.recipient_fee
+            )));
+        }
         let body_bytes = serde_json::to_vec(&params)?;
-        let url = format!("{base}/permissions/set");
+        let url = crate::host::message_box_endpoint(base, "/permissions/set")?;
         let response = self.post_json(&url, body_bytes).await?;
         check_status_error(&response.body)?;
 
@@ -57,7 +82,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Retrieve a single permission record.
     ///
-    /// GETs `/permissions/get` with camelCase query params (`recipient`, `messageBox`,
+    /// Resolves `recipient`'s host via the overlay when `override_host` is `None`
+    /// (unless pinned to this client's host), then GETs `/permissions/get` with
+    /// percent-encoded camelCase query params (`recipient`, `messageBox`,
     /// optional `sender`). Returns `None` when the server responds with
     /// `{"permission": null}`.
     pub async fn get_message_box_permission(
@@ -67,15 +94,20 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         sender: Option<&str>,
         override_host: Option<&str>,
     ) -> Result<Option<MessageBoxPermission>, MessageBoxError> {
-        let base = self.assert_initialized(override_host).await?;
+        let base = match override_host {
+            Some(host) => self.assert_initialized(Some(host)).await?.to_string(),
+            None => {
+                self.assert_initialized(None).await?;
+                self.resolve_host_for_recipient(recipient).await?
+            }
+        };
         // NOTE: query param key is camelCase `messageBox` — not snake_case.
-        let mut url = format!(
-            "{base}/permissions/get?recipient={}&messageBox={}",
-            recipient, message_box
-        );
+        let mut query: Vec<(&str, &str)> =
+            vec![("recipient", recipient), ("messageBox", message_box)];
         if let Some(s) = sender {
-            url.push_str(&format!("&sender={s}"));
+            query.push(("sender", s));
         }
+        let url = build_query_url(&base, "/permissions/get", &query)?;
 
         let response = self.get_json(&url).await?;
         check_status_error(&response.body)?;
@@ -86,9 +118,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// List permission records for this identity key.
     ///
-    /// GETs `/permissions/list` with snake_case `message_box` query param —
-    /// this is the unique endpoint that uses snake_case for its query key
-    /// (Pitfall 1: do NOT use `messageBox` here).
+    /// GETs `/permissions/list` with percent-encoded snake_case `message_box`
+    /// query param — this is the unique endpoint that uses snake_case for its
+    /// query key (Pitfall 1: do NOT use `messageBox` here).
     pub async fn list_message_box_permissions(
         &self,
         message_box: Option<&str>,
@@ -97,24 +129,22 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         override_host: Option<&str>,
     ) -> Result<Vec<MessageBoxPermission>, MessageBoxError> {
         let base = self.assert_initialized(override_host).await?;
-        let mut url = format!("{base}/permissions/list");
-        let mut params: Vec<String> = Vec::new();
+        let limit_str = limit.map(|l| l.to_string());
+        let offset_str = offset.map(|o| o.to_string());
+        let mut query: Vec<(&str, &str)> = Vec::new();
 
         // CRITICAL: key is snake_case `message_box` — NOT `messageBox`.
         if let Some(mb) = message_box {
-            params.push(format!("message_box={mb}"));
+            query.push(("message_box", mb));
         }
-        if let Some(l) = limit {
-            params.push(format!("limit={l}"));
+        if let Some(ref l) = limit_str {
+            query.push(("limit", l.as_str()));
         }
-        if let Some(o) = offset {
-            params.push(format!("offset={o}"));
+        if let Some(ref o) = offset_str {
+            query.push(("offset", o.as_str()));
         }
 
-        if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
-        }
+        let url = build_query_url(base, "/permissions/list", &query)?;
 
         let response = self.get_json(&url).await?;
         check_status_error(&response.body)?;
@@ -125,21 +155,29 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Get a delivery quote for sending a message to `recipient`'s `message_box`.
     ///
-    /// The response body is wrapped (`{"quote": {...}}`). The delivery agent's
-    /// identity key comes from the `x-bsv-auth-identity-key` response header —
-    /// NOT from the JSON body (Pitfall 2).
+    /// Resolves `recipient`'s host via the overlay when `override_host` is `None`
+    /// (unless pinned to this client's host). The response body is wrapped
+    /// (`{"quote": {...}}`). The delivery agent's identity key comes from the
+    /// `x-bsv-auth-identity-key` response header — NOT from the JSON body (Pitfall 2).
     pub async fn get_message_box_quote(
         &self,
         recipient: &str,
         message_box: &str,
         override_host: Option<&str>,
     ) -> Result<MessageBoxQuote, MessageBoxError> {
-        let base = self.assert_initialized(override_host).await?;
+        let base = match override_host {
+            Some(host) => self.assert_initialized(Some(host)).await?.to_string(),
+            None => {
+                self.assert_initialized(None).await?;
+                self.resolve_host_for_recipient(recipient).await?
+            }
+        };
         // NOTE: query param key is camelCase `messageBox` here.
-        let url = format!(
-            "{base}/permissions/quote?recipient={}&messageBox={}",
-            recipient, message_box
-        );
+        let url = build_query_url(
+            &base,
+            "/permissions/quote",
+            &[("recipient", recipient), ("messageBox", message_box)],
+        )?;
 
         let response = self.get_json(&url).await?;
         check_status_error(&response.body)?;
@@ -148,8 +186,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // This header is NOT in the JSON body — it is set by the BRC-31 server.
         let delivery_agent_identity_key = response
             .headers
-            .get("x-bsv-auth-identity-key")
-            .cloned()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-bsv-auth-identity-key"))
+            .map(|(_, v)| v.clone())
             .ok_or_else(|| MessageBoxError::MissingHeader("x-bsv-auth-identity-key".into()))?;
 
         let parsed: QuoteResponse = serde_json::from_slice(&response.body)?;
@@ -294,12 +333,12 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     .unwrap_or_else(|_| self.host().to_string())
             };
 
-            // Build the quote URL — multiple recipient query params per host would be ideal
-            // but the TS client issues one request per recipient; we match that behavior.
-            let url = format!(
-                "{host}/permissions/quote?recipient={}&messageBox={}",
-                recipient, message_box
-            );
+            // Build the quote URL with percent-encoded query parameters.
+            let url = build_query_url(
+                &host,
+                "/permissions/quote",
+                &[("recipient", recipient), ("messageBox", message_box)],
+            )?;
 
             let response = match self.get_json(&url).await {
                 Ok(r) => r,
@@ -318,7 +357,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             };
 
             // Extract delivery agent key from header — record per host.
-            if let Some(key) = response.headers.get("x-bsv-auth-identity-key") {
+            if let Some((_, key)) = response
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-bsv-auth-identity-key"))
+            {
                 delivery_agent_identity_key_by_host.insert(host.clone(), key.clone());
             }
 
@@ -375,27 +418,82 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         })
     }
 
-    /// Send a notification to multiple recipients at once.
+    /// Send an encrypted notification to multiple recipients.
     ///
-    /// Delegates to `send_message_to_recipients` with `message_box = "notifications"`.
-    /// Matches the TS `sendNotification` overload that accepts `PubKeyHex[]`.
+    /// Matches the TS `sendNotification(PubKeyHex[])` overload: because notifications
+    /// are per-recipient encrypted (whereas the batch `/sendMessage` route sends a
+    /// single shared unencrypted body), each recipient is sent an individual
+    /// encrypted `send_message` with `check_permissions = true`.
     pub async fn send_notification_to_recipients(
         &self,
         recipients: &[&str],
         body: &str,
         override_host: Option<&str>,
     ) -> Result<crate::types::SendListResult, MessageBoxError> {
-        use crate::types::SendListParams;
+        use crate::types::{FailedRecipient, SendListResult, SentRecipient};
 
-        let params = SendListParams {
-            recipients: recipients.iter().map(|s| s.to_string()).collect(),
-            message_box: "notifications".to_string(),
-            body: body.to_string(),
-            skip_encryption: Some(false),
+        self.assert_initialized(override_host).await?;
+        if recipients.is_empty() {
+            return Err(MessageBoxError::Validation(
+                "send_notification_to_recipients requires at least one recipient.".to_string(),
+            ));
+        }
+
+        let mut sent = Vec::new();
+        let mut blocked = Vec::new();
+        let mut failed = Vec::new();
+
+        for &recipient in recipients {
+            match self
+                .send_message(
+                    recipient,
+                    "notifications",
+                    body,
+                    false,
+                    true,
+                    None,
+                    override_host,
+                )
+                .await
+            {
+                Ok(message_id) => sent.push(SentRecipient {
+                    recipient: recipient.to_string(),
+                    message_id,
+                }),
+                Err(MessageBoxError::Validation(msg))
+                    if msg.to_ascii_lowercase().contains("blocked") =>
+                {
+                    blocked.push(recipient.to_string());
+                }
+                Err(e) => failed.push(FailedRecipient {
+                    recipient: recipient.to_string(),
+                    error: e.to_string(),
+                }),
+            }
+        }
+
+        let status = if sent.is_empty() {
+            "error"
+        } else if failed.is_empty() && blocked.is_empty() {
+            "success"
+        } else {
+            "partial"
         };
 
-        self.send_message_to_recipients(&params, override_host)
-            .await
+        Ok(SendListResult {
+            status: status.to_string(),
+            description: format!(
+                "Sent notifications to {} of {} recipients ({} blocked, {} failed).",
+                sent.len(),
+                recipients.len(),
+                blocked.len(),
+                failed.len()
+            ),
+            sent,
+            blocked,
+            failed,
+            totals: None,
+        })
     }
 }
 

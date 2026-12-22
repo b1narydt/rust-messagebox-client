@@ -232,9 +232,9 @@ pub struct MessageBoxPermission {
     pub message_box: String,
     #[serde(alias = "recipientFee")]
     pub recipient_fee: i64,
-    #[serde(alias = "createdAt")]
+    #[serde(default, alias = "createdAt")]
     pub created_at: String,
-    #[serde(alias = "updatedAt")]
+    #[serde(default, alias = "updatedAt")]
     pub updated_at: String,
 }
 
@@ -275,9 +275,11 @@ pub struct SendMessageParams {
     pub message_id: String,
 }
 
-/// Payment structure included in a sendMessage request when check_permissions requires a fee.
-///
-/// Serializes the transaction bytes and outputs to wire format matching TS Payment type.
+/// Legacy payment structure kept only for source compatibility.
+#[allow(deprecated)]
+#[deprecated(
+    note = "Use Payment and PaymentOutput instead (canonical BRC-29 / TS MessageBox wire format)"
+)]
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct MessagePayment {
@@ -287,7 +289,10 @@ pub struct MessagePayment {
     pub outputs: Vec<MessagePaymentOutput>,
 }
 
-/// One output entry in a MessagePayment.
+/// Legacy output entry in a `MessagePayment`, kept only for source compatibility.
+#[deprecated(
+    note = "Use PaymentOutput and PaymentRemittanceInfo instead (canonical BRC-29 / TS MessageBox wire format)"
+)]
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct MessagePaymentOutput {
@@ -297,12 +302,50 @@ pub struct MessagePaymentOutput {
     pub sender_identity_key: String,
 }
 
-/// Wire format wrapper — serializes as `{"message": <params>}` for the `/sendMessage` endpoint.
+/// Wire format wrapper — serializes as `{"message": <params>, "payment": <Payment>}` for `/sendMessage`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SendMessageRequest {
     pub message: SendMessageParams,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub payment: Option<MessagePayment>,
+    pub payment: Option<Payment>,
+}
+
+/// Body payload for a batched multi-recipient `/sendMessage` request:
+/// either a single shared string (when `skipEncryption` is true) or a
+/// per-recipient map of encrypted bodies (`{ "<pubkey>": "<ciphertext>" }`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SendBatchBody {
+    Shared(String),
+    PerRecipient(HashMap<String, String>),
+}
+
+/// Parameters for a batched multi-recipient `/sendMessage` request.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SendBatchMessageParams {
+    pub recipients: Vec<String>,
+    pub message_box: String,
+    pub message_id: Vec<String>,
+    pub body: SendBatchBody,
+}
+
+/// Wire format wrapper for batched multi-recipient `/sendMessage`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SendBatchMessageRequest {
+    pub message: SendBatchMessageParams,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment: Option<Payment>,
+}
+
+/// Options for [`crate::MessageBoxClient::send_message_with_options`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SendMessageOptions {
+    pub skip_encryption: bool,
+    pub check_permissions: bool,
+    pub message_id: Option<String>,
+    /// Caller-enforced satoshi ceiling for an automatically created permission payment.
+    pub maximum_payment: Option<u64>,
 }
 
 /// Parameters for listing messages from a specific inbox.
@@ -310,6 +353,29 @@ pub struct SendMessageRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ListMessagesParams {
     pub message_box: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// Pagination and lookup options for `list_messages*_with_options`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListMessagesOptions {
+    /// Starting message offset.
+    pub offset: Option<u64>,
+    /// Compatibility alias for `offset`; both values must match when supplied together.
+    pub skip: Option<u64>,
+    /// Maximum total messages accumulated across pages (`None` retains fetch-all behavior).
+    pub limit: Option<u64>,
+    /// Per-request server page size (`None` lets the server choose its configured default).
+    pub page_size: Option<u64>,
+    /// Optional page-count ceiling (`None` preserves fetch-all compatibility).
+    pub max_pages: Option<usize>,
+    /// Optional exact message identifier for an indexed single-message lookup.
+    pub message_id: Option<String>,
 }
 
 /// Parameters for acknowledging (marking as read) a set of messages.
@@ -331,9 +397,9 @@ pub struct ServerPeerMessage {
     pub message_id: String,
     pub body: String,
     pub sender: String,
-    #[serde(alias = "createdAt")]
+    #[serde(default, alias = "createdAt")]
     pub created_at: String,
-    #[serde(alias = "updatedAt")]
+    #[serde(default, alias = "updatedAt")]
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acknowledged: Option<bool>,
@@ -453,6 +519,12 @@ pub struct AuthenticatedPeerMessage {
 pub struct ListMessagesResponse {
     pub status: String,
     pub messages: Vec<ServerPeerMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
 }
 
 /// Response from the `/sendMessage` endpoint.
@@ -460,9 +532,15 @@ pub struct ListMessagesResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageResponse {
     pub status: String,
-    /// The server-assigned message ID (may be absent on some server versions).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The server-assigned message ID (may be absent on v2 responses using `results`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// Optional bounded informational message returned by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Per-recipient delivery results returned by MessageBox server v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<SentRecipient>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +565,80 @@ pub struct WsSendMessagePayload {
     pub message_id: String,
     pub recipient: String,
     pub body: String,
+}
+
+/// Live WebSocket connection state reported via `on_live_status`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LiveConnectionState {
+    Connecting,
+    Live,
+    Reconnecting,
+    Closed,
+}
+
+/// Snapshot of the live WebSocket state and currently joined rooms.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStatus {
+    pub state: LiveConnectionState,
+    pub rooms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Forwarding options for the underlying `authsocket::AuthSocketClient`.
+///
+/// Mirrors TypeScript `MessageBoxSocketOptions`: `auto_connect: Some(false)`
+/// and `retries: Some(_)` are explicitly rejected by [`Self::validate`] because
+/// disabling auto-connect stalls `initialize_connection` and Socket.IO retries
+/// conflict with AuthSocket's protocol-level acknowledgements.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocketOptions {
+    /// Timeout waiting for initial BRC-103 WebSocket authentication.
+    pub authentication_success_timeout: Option<std::time::Duration>,
+    /// Rejects `Some(false)` to match TypeScript `MessageBoxForwardedManagerOptions`.
+    pub auto_connect: Option<bool>,
+    /// Rejects `Some(_)` to match TypeScript `MessageBoxForwardedManagerOptions`.
+    pub retries: Option<u32>,
+}
+
+impl SocketOptions {
+    /// Validate that forbidden options are not set.
+    pub fn validate(&self) -> Result<(), crate::error::MessageBoxError> {
+        if self.auto_connect == Some(false) {
+            return Err(crate::error::MessageBoxError::Validation(
+                "socket_options.auto_connect cannot be false: live socket authentication requires automatic connection".to_string(),
+            ));
+        }
+        if self.retries.is_some() {
+            return Err(crate::error::MessageBoxError::Validation(
+                "socket_options.retries is not supported with AuthSocket protocol acknowledgements"
+                    .to_string(),
+            ));
+        }
+        if let Some(timeout) = self.authentication_success_timeout {
+            if timeout.is_zero() {
+                return Err(crate::error::MessageBoxError::Validation(
+                    "socket_options.authentication_success_timeout must be greater than zero"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Build `authsocket::AuthSocketClientOptions` after validating options.
+    pub fn to_authsocket_options(
+        &self,
+    ) -> Result<authsocket::AuthSocketClientOptions, crate::error::MessageBoxError> {
+        self.validate()?;
+        let mut opts = authsocket::AuthSocketClientOptions::default();
+        if let Some(timeout) = self.authentication_success_timeout {
+            opts.set_authentication_success_timeout(timeout);
+        }
+        Ok(opts)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +678,12 @@ pub struct PaymentRequestMessage {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRequestResponse {
+    /// Authenticated envelope message ID. Present on list/live receive results, absent on send bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Authenticated envelope sender. Present on list/live receive results, absent on send bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     pub request_id: String,
     pub status: String, // "paid" | "declined"
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -572,6 +730,189 @@ pub struct PaymentRequestResult {
 // Phase 3 — PeerPay payment types
 // ---------------------------------------------------------------------------
 
+/// Maximum accepted raw byte size of a PeerPay transaction (64 MiB, matching TS PeerPayClient).
+pub const MAX_PAYMENT_TRANSACTION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PAYMENT_NOTE_CHARACTERS: usize = 500;
+const MAX_PAYMENT_NOTE_BYTES: usize = 2000;
+const MAX_PAYMENT_PAYMAIL_BYTES: usize = 254;
+const MAX_PAYMAIL_ALIAS_BYTES: usize = 64;
+const MAX_PAYMAIL_DOMAIN_BYTES: usize = 253;
+const MAX_PAYMAIL_LABEL_BYTES: usize = 63;
+
+fn has_control_characters(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'))
+}
+
+fn is_valid_paymail_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PAYMAIL_LABEL_BYTES {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+/// Validate a paymail address using the same grammar as `@bsv/message-box-client`.
+pub fn is_valid_paymail_address(value: &str) -> bool {
+    if value.len() > MAX_PAYMENT_PAYMAIL_BYTES {
+        return false;
+    }
+    let Some((alias, domain)) = value.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') {
+        return false;
+    }
+    if alias.is_empty() || alias.len() > MAX_PAYMAIL_ALIAS_BYTES {
+        return false;
+    }
+    let alias_ok = alias
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'));
+    if !alias_ok {
+        return false;
+    }
+    if domain.is_empty() || domain.len() > MAX_PAYMAIL_DOMAIN_BYTES {
+        return false;
+    }
+    domain.split('.').all(is_valid_paymail_label)
+}
+
+/// Validate an optional PeerPay note, dropping invalid values to `None` (never erroring).
+pub fn sanitize_optional_note(value: &str) -> Option<String> {
+    if value.trim().is_empty()
+        || value.chars().count() > MAX_PAYMENT_NOTE_CHARACTERS
+        || value.len() > MAX_PAYMENT_NOTE_BYTES
+        || has_control_characters(value)
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Validate an optional PeerPay paymail, dropping invalid values to `None` (never erroring).
+pub fn sanitize_optional_paymail(value: &str) -> Option<String> {
+    if is_valid_paymail_address(value) {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn deserialize_optional_note<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .and_then(sanitize_optional_note))
+}
+
+fn deserialize_optional_paymail<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .and_then(sanitize_optional_paymail))
+}
+
+fn deserialize_peer_pay_transaction<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use base64::Engine;
+    use serde::de::Error as DeError;
+
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_PAYMENT_TRANSACTION_BYTES {
+                return Err(DeError::custom(
+                    "payment transaction byte array must be non-empty and within 64 MiB",
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let n = item
+                    .as_u64()
+                    .ok_or_else(|| DeError::custom("transaction array elements must be bytes"))?;
+                if n > 255 {
+                    return Err(DeError::custom("transaction byte value out of 0..=255 range"));
+                }
+                out.push(n as u8);
+            }
+            Ok(out)
+        }
+        serde_json::Value::String(encoded) => {
+            if encoded.is_empty() || encoded.len() % 4 != 0 {
+                return Err(DeError::custom(
+                    "payment transaction Base64 string must be non-empty canonical padded Base64",
+                ));
+            }
+            // Conservative upper bound before allocating decoded buffer.
+            let max_encoded_len = MAX_PAYMENT_TRANSACTION_BYTES.div_ceil(3) * 4;
+            if encoded.len() > max_encoded_len {
+                return Err(DeError::custom(
+                    "payment transaction Base64 string exceeds 64 MiB limit",
+                ));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&encoded)
+                .map_err(|e| DeError::custom(format!("invalid Base64 payment transaction: {e}")))?;
+            if decoded.is_empty() || decoded.len() > MAX_PAYMENT_TRANSACTION_BYTES {
+                return Err(DeError::custom(
+                    "decoded payment transaction must be non-empty and within 64 MiB",
+                ));
+            }
+            Ok(decoded)
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() || map.len() > MAX_PAYMENT_TRANSACTION_BYTES {
+                return Err(DeError::custom(
+                    "payment transaction object must be non-empty and within 64 MiB",
+                ));
+            }
+            let len = map.len();
+            let mut out = vec![0u8; len];
+            let mut seen = vec![false; len];
+            for (key, val) in map {
+                // Reject non-canonical integer keys (leading zeros like "01", signs, whitespace).
+                let idx: usize = key
+                    .parse()
+                    .map_err(|_| DeError::custom("transaction object key must be a dense index"))?;
+                if idx >= len || idx.to_string() != key || seen[idx] {
+                    return Err(DeError::custom(
+                        "transaction object keys must form dense canonical 0..N indices",
+                    ));
+                }
+                let byte = val
+                    .as_u64()
+                    .ok_or_else(|| DeError::custom("transaction object values must be bytes"))?;
+                if byte > 255 {
+                    return Err(DeError::custom("transaction byte value out of 0..=255 range"));
+                }
+                out[idx] = byte as u8;
+                seen[idx] = true;
+            }
+            Ok(out)
+        }
+        _ => Err(DeError::custom(
+            "payment transaction must be a byte array, canonical Base64 string, or dense byte-index object",
+        )),
+    }
+}
+
 /// Custom instructions embedded in a PeerPay transaction output.
 ///
 /// Serializes to camelCase JSON for the TS wire format.
@@ -588,18 +929,36 @@ pub struct PaymentCustomInstructions {
 /// A PeerPay payment token sent to a recipient's payment_inbox.
 ///
 /// Serializes to camelCase JSON matching the TS PaymentToken wire format:
-/// - `transaction` is a number array (Vec<u8>) on the wire
-/// - `outputIndex` is omitted at creation time (None); defaulted to 0 at accept time
+/// - `transaction` serializes as a number array (`Vec<u8>`) and deserializes
+///   from a byte array, canonical padded Base64 string, or dense `0..N` byte object
+/// - `outputIndex` is omitted at creation time (`None`); defaulted to 0 at accept time
+/// - `note` and `paymail` are optional sender metadata; malformed values on
+///   deserialization are silently dropped to `None` so payments are never lost
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentToken {
     pub custom_instructions: PaymentCustomInstructions,
     /// Raw transaction bytes.
+    #[serde(deserialize_with = "deserialize_peer_pay_transaction")]
     pub transaction: Vec<u8>,
     pub amount: u64,
     /// Only present after being set by the sender; defaults to 0 at accept time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_index: Option<u32>,
+    /// Optional sender note (bounded to 500 Unicode scalar values / 2000 UTF-8 bytes, no control chars).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_note",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<String>,
+    /// Optional sender paymail address (`alias@domain`, <= 254 bytes).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_paymail",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paymail: Option<String>,
 }
 
 /// A parsed incoming payment from the payment_inbox.
@@ -736,6 +1095,8 @@ mod tests {
             transaction: vec![1, 2, 3],
             amount: 1000,
             output_index: Some(0),
+            note: Some("thanks!".to_string()),
+            paymail: Some("alice@example.com".to_string()),
         };
         let json = serde_json::to_string(&token).unwrap();
         // Verify camelCase field names
@@ -755,6 +1116,11 @@ mod tests {
         assert!(
             json.contains("\"outputIndex\""),
             "outputIndex present when Some"
+        );
+        assert!(json.contains("\"note\":\"thanks!\""), "note serialized");
+        assert!(
+            json.contains("\"paymail\":\"alice@example.com\""),
+            "paymail serialized"
         );
         // No snake_case leakage
         assert!(
@@ -776,6 +1142,8 @@ mod tests {
             transaction: vec![0xab, 0xcd],
             amount: 500,
             output_index: None,
+            note: None,
+            paymail: None,
         };
         let json = serde_json::to_string(&token).unwrap();
         // outputIndex must be absent when None
@@ -783,8 +1151,10 @@ mod tests {
             !json.contains("outputIndex"),
             "outputIndex absent when None"
         );
-        // payee must be absent when None
+        // payee, note, paymail must be absent when None
         assert!(!json.contains("payee"), "payee absent when None");
+        assert!(!json.contains("note"), "note absent when None");
+        assert!(!json.contains("paymail"), "paymail absent when None");
     }
 
     #[test]
@@ -798,6 +1168,8 @@ mod tests {
             transaction: vec![0x01],
             amount: 2000,
             output_index: None,
+            note: None,
+            paymail: None,
         };
         let incoming = IncomingPayment {
             token: token.clone(),
@@ -807,6 +1179,114 @@ mod tests {
         assert_eq!(incoming.sender, "03sender");
         assert_eq!(incoming.message_id, "msg001");
         assert_eq!(incoming.token.amount, 2000);
+    }
+
+    #[test]
+    fn payment_token_deserializes_base64_and_dense_object_transactions() {
+        // Canonical padded Base64 ("AQID" == [1, 2, 3])
+        let b64_json = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": "AQID",
+            "amount": 1000,
+            "note": "lunch",
+            "paymail": "bob@bsv.example"
+        }"#;
+        let tok: PaymentToken = serde_json::from_str(b64_json).unwrap();
+        assert_eq!(tok.transaction, vec![1, 2, 3]);
+        assert_eq!(tok.note.as_deref(), Some("lunch"));
+        assert_eq!(tok.paymail.as_deref(), Some("bob@bsv.example"));
+
+        // Dense numeric-key object (JSON-serialized Uint8Array)
+        let obj_json = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": { "0": 10, "1": 20, "2": 30 },
+            "amount": 500
+        }"#;
+        let tok2: PaymentToken = serde_json::from_str(obj_json).unwrap();
+        assert_eq!(tok2.transaction, vec![10, 20, 30]);
+
+        // Unpadded or whitespace Base64 rejected
+        let unpadded = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": "AQI",
+            "amount": 100
+        }"#;
+        assert!(serde_json::from_str::<PaymentToken>(unpadded).is_err());
+
+        // Sparse object rejected
+        let sparse = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": { "0": 1, "2": 3 },
+            "amount": 100
+        }"#;
+        assert!(serde_json::from_str::<PaymentToken>(sparse).is_err());
+
+        // Empty array rejected
+        let empty = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": [],
+            "amount": 100
+        }"#;
+        assert!(serde_json::from_str::<PaymentToken>(empty).is_err());
+    }
+
+    #[test]
+    fn payment_token_drops_invalid_note_and_paymail_without_failing() {
+        let json = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": [1, 2, 3],
+            "amount": 1000,
+            "note": "has\u0007control",
+            "paymail": "not-a-paymail"
+        }"#;
+        let tok: PaymentToken = serde_json::from_str(json).unwrap();
+        assert_eq!(tok.transaction, vec![1, 2, 3]);
+        assert_eq!(tok.note, None);
+        assert_eq!(tok.paymail, None);
+
+        let non_string_meta = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": [1, 2, 3],
+            "amount": 1000,
+            "note": 12345,
+            "paymail": ["a@b.com"]
+        }"#;
+        let tok2: PaymentToken = serde_json::from_str(non_string_meta).unwrap();
+        assert_eq!(tok2.note, None);
+        assert_eq!(tok2.paymail, None);
+    }
+
+    #[test]
+    fn socket_options_validation_rejects_forbidden_fields() {
+        assert!(SocketOptions::default().validate().is_ok());
+        assert!(SocketOptions {
+            authentication_success_timeout: Some(std::time::Duration::from_secs(5)),
+            auto_connect: Some(true),
+            retries: None,
+        }
+        .to_authsocket_options()
+        .is_ok());
+
+        assert!(SocketOptions {
+            auto_connect: Some(false),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        assert!(SocketOptions {
+            retries: Some(3),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        assert!(SocketOptions {
+            authentication_success_timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
     }
 
     // -----------------------------------------------------------------------

@@ -550,9 +550,12 @@ async fn a_reconnect_fails_the_sends_waiting_on_the_old_socket() {
     within(reconnect_ws(
         &sender.ws_state,
         &sender.subscriptions,
+        &sender.joined_rooms,
+        &sender.on_live_status,
         &sender.ws_connections,
         &sender.ws_dial_lock,
         &dial,
+        true,
     ))
     .await
     .expect("reconnect");

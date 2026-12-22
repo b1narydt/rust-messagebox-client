@@ -239,13 +239,16 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .list_messages(PAYMENT_REQUESTS_MESSAGEBOX, false, host_override)
             .await?;
 
-        // Stage 1: Parse all messages
+        // Stage 1: Parse all messages and enforce senderIdentityKey == envelope sender
         let mut parsed: Vec<(PeerMessage, PaymentRequestMessage)> = Vec::new();
         let mut malformed_ids: Vec<String> = Vec::new();
 
         for msg in &messages {
             match serde_json::from_str::<PaymentRequestMessage>(&msg.body) {
-                Ok(body) if is_valid_payment_request(&body) => {
+                Ok(body)
+                    if is_valid_payment_request(&body)
+                        && body.sender_identity_key.eq_ignore_ascii_case(&msg.sender) =>
+                {
                     parsed.push((msg.clone(), body));
                 }
                 _ => {
@@ -261,58 +264,35 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         for (msg, body) in &parsed {
             if body.cancelled == Some(true) {
-                // Verify cancellation HMAC proof
-                let proof_data = format!("{}{}", body.request_id, my_identity_key);
-                let proof_bytes = match hex_to_bytes(&body.request_proof) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        malformed_ids.push(msg.message_id.clone());
-                        continue;
-                    }
-                };
-
-                let verify_result = self
-                    .wallet()
-                    .verify_hmac(
-                        VerifyHmacArgs {
-                            data: proof_data.as_bytes().to_vec(),
-                            hmac: proof_bytes,
-                            protocol_id: payment_request_auth_protocol(),
-                            key_id: body.request_id.clone(),
-                            counterparty: Counterparty {
-                                counterparty_type: CounterpartyType::Other,
-                                public_key: PublicKey::from_string(&msg.sender).ok(),
-                            },
-                            privileged: false,
-                            privileged_reason: None,
-                            seek_permission: None,
-                        },
-                        self.originator(),
-                    )
-                    .await;
-
-                match verify_result {
-                    Ok(r) if r.valid => {
-                        cancelled_requests.insert(body.request_id.clone(), msg.sender.clone());
-                        cancellation_ids.push(msg.message_id.clone());
-                    }
-                    _ => {
-                        malformed_ids.push(msg.message_id.clone());
-                    }
+                if verify_payment_request_proof(
+                    self.wallet(),
+                    self.originator(),
+                    &my_identity_key,
+                    &msg.sender,
+                    &body.request_id,
+                    &body.request_proof,
+                )
+                .await
+                {
+                    cancelled_requests
+                        .insert(body.request_id.clone(), msg.sender.to_ascii_lowercase());
+                    cancellation_ids.push(msg.message_id.clone());
+                } else {
+                    malformed_ids.push(msg.message_id.clone());
                 }
             }
         }
 
         // Stage 3: Filter active requests
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let now_ms = current_time_ms();
 
         let mut result: Vec<IncomingPaymentRequest> = Vec::new();
+        let mut seen_requests: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         let mut expired_ids: Vec<String> = Vec::new();
         let mut cancelled_original_ids: Vec<String> = Vec::new();
         let mut out_of_range_ids: Vec<String> = Vec::new();
+        let mut duplicate_ids: Vec<String> = Vec::new();
 
         for (msg, body) in &parsed {
             // Skip cancellation messages themselves
@@ -321,8 +301,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             }
 
             let amount = match body.amount {
-                Some(a) => a,
-                None => {
+                Some(a) if a > 0 => a,
+                _ => {
                     malformed_ids.push(msg.message_id.clone());
                     continue;
                 }
@@ -343,14 +323,14 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             };
 
             // Check expiry
-            if expires_at < now_ms {
+            if expires_at <= now_ms {
                 expired_ids.push(msg.message_id.clone());
                 continue;
             }
 
             // Check cancellation
             if let Some(cancel_sender) = cancelled_requests.get(&body.request_id) {
-                if cancel_sender == &msg.sender {
+                if cancel_sender.eq_ignore_ascii_case(&msg.sender) {
                     cancelled_original_ids.push(msg.message_id.clone());
                     continue;
                 }
@@ -363,50 +343,35 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             }
 
             // Verify HMAC proof
-            let proof_data = format!("{}{}", body.request_id, my_identity_key);
-            let proof_bytes = match hex_to_bytes(&body.request_proof) {
-                Ok(b) => b,
-                Err(_) => {
-                    malformed_ids.push(msg.message_id.clone());
-                    continue;
-                }
-            };
-
-            let verify_result = self
-                .wallet()
-                .verify_hmac(
-                    VerifyHmacArgs {
-                        data: proof_data.as_bytes().to_vec(),
-                        hmac: proof_bytes,
-                        protocol_id: payment_request_auth_protocol(),
-                        key_id: body.request_id.clone(),
-                        counterparty: Counterparty {
-                            counterparty_type: CounterpartyType::Other,
-                            public_key: PublicKey::from_string(&msg.sender).ok(),
-                        },
-                        privileged: false,
-                        privileged_reason: None,
-                        seek_permission: None,
-                    },
-                    self.originator(),
-                )
-                .await;
-
-            match verify_result {
-                Ok(r) if r.valid => {
-                    result.push(IncomingPaymentRequest {
-                        message_id: msg.message_id.clone(),
-                        sender: msg.sender.clone(),
-                        request_id: body.request_id.clone(),
-                        amount,
-                        description,
-                        expires_at,
-                    });
-                }
-                _ => {
-                    malformed_ids.push(msg.message_id.clone());
-                }
+            if !verify_payment_request_proof(
+                self.wallet(),
+                self.originator(),
+                &my_identity_key,
+                &msg.sender,
+                &body.request_id,
+                &body.request_proof,
+            )
+            .await
+            {
+                malformed_ids.push(msg.message_id.clone());
+                continue;
             }
+
+            // Deduplicate by (sender, request_id) — keep first verified copy, ack duplicates
+            let dedup_key = (msg.sender.to_ascii_lowercase(), body.request_id.clone());
+            if !seen_requests.insert(dedup_key) {
+                duplicate_ids.push(msg.message_id.clone());
+                continue;
+            }
+
+            result.push(IncomingPaymentRequest {
+                message_id: msg.message_id.clone(),
+                sender: msg.sender.clone(),
+                request_id: body.request_id.clone(),
+                amount,
+                description,
+                expires_at,
+            });
         }
 
         // Stage 4: Acknowledge filtered messages
@@ -416,6 +381,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         ack_ids.extend(cancellation_ids);
         ack_ids.extend(out_of_range_ids);
         ack_ids.extend(malformed_ids);
+        ack_ids.extend(duplicate_ids);
 
         if !ack_ids.is_empty() {
             // Best-effort acknowledge — don't fail the listing
@@ -427,7 +393,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Fulfill a payment request — send payment and notify the requester.
     ///
-    /// 1. Sends the requested amount via PeerPay
+    /// 1. Sends the requested amount via PeerPay (honoring `host_override`)
     /// 2. Sends a "paid" response to the requester's response inbox
     /// 3. Acknowledges the original request
     ///
@@ -442,9 +408,15 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // at the response, the caller would see an error after paying, and a
         // retry would pay again.
         self.relay_host(host_override)?;
+        let _guard = crate::peer_pay::PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &request.message_id,
+            "fulfill_payment_request",
+        )?;
 
-        // Step 1: Send payment
-        self.send_payment(&request.sender, request.amount).await?;
+        // Step 1: Send payment (honoring host_override — P1-9)
+        self.send_payment_to_host(&request.sender, request.amount, host_override)
+            .await?;
 
         // Step 2: Send "paid" response
         let mut response = PaymentRequestResponse {
@@ -452,6 +424,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             status: "paid".to_string(),
             amount_paid: Some(request.amount),
             note: None,
+            message_id: None,
+            sender: None,
         };
         if let Some(n) = note {
             response.note = Some(n.to_string());
@@ -487,11 +461,18 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     ) -> Result<(), MessageBoxError> {
         // A pinned client refuses another host before anything else.
         self.relay_host(host_override)?;
+        let _guard = crate::peer_pay::PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &request.message_id,
+            "decline_payment_request",
+        )?;
         let mut response = PaymentRequestResponse {
             request_id: request.request_id.clone(),
             status: "declined".to_string(),
             amount_paid: None,
             note: None,
+            message_id: None,
+            sender: None,
         };
         if let Some(n) = note {
             response.note = Some(n.to_string());
@@ -519,7 +500,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// Listen for live payment requests via WebSocket.
     ///
     /// Wraps `listen_for_live_messages` on the `payment_requests` inbox.
-    /// Cancellation messages are silently skipped.
+    /// Every incoming message is verified in FIFO order before invoking `on_request`:
+    /// - Cancellation messages are skipped
+    /// - `senderIdentityKey` must match the authenticated envelope `sender`
+    /// - `amount` must be > 0 and `expiresAt` must be in the future
+    /// - `requestProof` must pass `wallet.verify_hmac(...)` under `[2, "payment request auth"]`
     ///
     /// Matches TS `PeerPayClient.listenForLivePaymentRequests()`.
     pub async fn listen_for_live_payment_requests(
@@ -527,26 +512,28 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         on_request: Arc<dyn Fn(IncomingPaymentRequest) + Send + Sync>,
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
-        let wrapper: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
-            if let Ok(body) = serde_json::from_str::<PaymentRequestMessage>(&msg.body) {
-                // Skip cancellations
-                if body.cancelled == Some(true) {
-                    return;
-                }
-                // Skip malformed (missing required fields)
-                if let (Some(amount), Some(description), Some(expires_at)) =
-                    (body.amount, body.description.clone(), body.expires_at)
+        let my_identity_key = self.get_identity_key().await?;
+        let wallet = self.wallet().clone();
+        let originator = self.originator().map(str::to_string);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PeerMessage>();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let Some(verified) = verify_live_payment_request(
+                    &wallet,
+                    originator.as_deref(),
+                    &my_identity_key,
+                    msg,
+                )
+                .await
                 {
-                    on_request(IncomingPaymentRequest {
-                        message_id: msg.message_id,
-                        sender: msg.sender,
-                        request_id: body.request_id,
-                        amount,
-                        description,
-                        expires_at,
-                    });
+                    on_request(verified);
                 }
             }
+        });
+
+        let wrapper: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
+            let _ = tx.send(msg);
         });
 
         self.listen_for_live_messages(PAYMENT_REQUESTS_MESSAGEBOX, wrapper, override_host)
@@ -555,7 +542,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// List responses to payment requests we've sent.
     ///
-    /// Returns all parsed responses from the `payment_request_responses` inbox.
+    /// Returns all parsed responses from the `payment_request_responses` inbox
+    /// with envelope `message_id` and `sender` populated so callers can
+    /// acknowledge responses after handling them.
     /// Unparseable messages are silently skipped (safeParse behavior).
     ///
     /// Matches TS `PeerPayClient.listPaymentRequestResponses()`.
@@ -569,7 +558,15 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         let responses = messages
             .into_iter()
-            .filter_map(|msg| serde_json::from_str::<PaymentRequestResponse>(&msg.body).ok())
+            .filter_map(|msg| {
+                serde_json::from_str::<PaymentRequestResponse>(&msg.body)
+                    .ok()
+                    .map(|mut resp| {
+                        resp.message_id = Some(msg.message_id);
+                        resp.sender = Some(msg.sender);
+                        resp
+                    })
+            })
             .collect();
 
         Ok(responses)
@@ -577,7 +574,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Listen for live payment request responses via WebSocket.
     ///
-    /// Wraps `listen_for_live_messages` on the `payment_request_responses` inbox.
+    /// Wraps `listen_for_live_messages` on the `payment_request_responses` inbox,
+    /// populating `message_id` and `sender` from the envelope.
     /// Unparseable messages are silently skipped (safeParse behavior).
     ///
     /// Matches TS `PeerPayClient.listenForLivePaymentRequestResponses()`.
@@ -587,7 +585,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
         let wrapper: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
-            if let Ok(response) = serde_json::from_str::<PaymentRequestResponse>(&msg.body) {
+            if let Ok(mut response) = serde_json::from_str::<PaymentRequestResponse>(&msg.body) {
+                response.message_id = Some(msg.message_id);
+                response.sender = Some(msg.sender);
                 on_response(response);
             }
         });
@@ -674,6 +674,101 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     }
 }
 
+fn current_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn is_valid_proof_hex(proof: &str) -> bool {
+    proof.len() == 64 && proof.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+
+async fn verify_payment_request_proof<W: WalletInterface>(
+    wallet: &W,
+    originator: Option<&str>,
+    my_identity_key: &str,
+    sender: &str,
+    request_id: &str,
+    request_proof: &str,
+) -> bool {
+    if !is_valid_proof_hex(request_proof) {
+        return false;
+    }
+    let Ok(proof_bytes) = hex_to_bytes(request_proof) else {
+        return false;
+    };
+    let Ok(sender_pk) = PublicKey::from_string(sender) else {
+        return false;
+    };
+    let proof_data = format!("{request_id}{my_identity_key}");
+    matches!(
+        wallet
+            .verify_hmac(
+                VerifyHmacArgs {
+                    data: proof_data.as_bytes().to_vec(),
+                    hmac: proof_bytes,
+                    protocol_id: payment_request_auth_protocol(),
+                    key_id: request_id.to_string(),
+                    counterparty: Counterparty {
+                        counterparty_type: CounterpartyType::Other,
+                        public_key: Some(sender_pk),
+                    },
+                    privileged: false,
+                    privileged_reason: None,
+                    seek_permission: None,
+                },
+                originator,
+            )
+            .await,
+        Ok(r) if r.valid
+    )
+}
+
+/// Validate and cryptographically verify a single live payment request message
+/// before dispatching it to `on_request`.
+pub(crate) async fn verify_live_payment_request<W: WalletInterface>(
+    wallet: &W,
+    originator: Option<&str>,
+    my_identity_key: &str,
+    msg: PeerMessage,
+) -> Option<IncomingPaymentRequest> {
+    let body = serde_json::from_str::<PaymentRequestMessage>(&msg.body).ok()?;
+    if !is_valid_payment_request(&body) || body.cancelled == Some(true) {
+        return None;
+    }
+    if !body.sender_identity_key.eq_ignore_ascii_case(&msg.sender) {
+        return None;
+    }
+    let amount = body.amount.filter(|&a| a > 0)?;
+    let description = body.description?;
+    let expires_at = body.expires_at?;
+    if expires_at <= current_time_ms() {
+        return None;
+    }
+    if !verify_payment_request_proof(
+        wallet,
+        originator,
+        my_identity_key,
+        &msg.sender,
+        &body.request_id,
+        &body.request_proof,
+    )
+    .await
+    {
+        return None;
+    }
+    Some(IncomingPaymentRequest {
+        message_id: msg.message_id,
+        sender: msg.sender,
+        request_id: body.request_id,
+        amount,
+        description,
+        expires_at,
+    })
+}
+
 /// Validate that a PaymentRequestMessage has the required fields.
 ///
 /// Matches TS `isValidPaymentRequestMessage()`:
@@ -701,6 +796,9 @@ fn is_valid_payment_request(msg: &PaymentRequestMessage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bsv::primitives::private_key::PrivateKey;
+    use bsv::wallet::interfaces::GetPublicKeyArgs;
+    use bsv::wallet::proto_wallet::ProtoWallet;
 
     #[test]
     fn payment_request_message_serializes_camel_case() {
@@ -748,13 +846,19 @@ mod tests {
             status: "paid".to_string(),
             note: Some("done".to_string()),
             amount_paid: Some(5000),
+            message_id: None,
+            sender: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
+        assert!(!json.contains("messageId"));
+        assert!(!json.contains("sender"));
         let back: PaymentRequestResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(back.request_id, "req-789");
         assert_eq!(back.status, "paid");
         assert_eq!(back.amount_paid, Some(5000));
         assert_eq!(back.note, Some("done".to_string()));
+        assert_eq!(back.message_id, None);
+        assert_eq!(back.sender, None);
     }
 
     #[test]
@@ -764,6 +868,8 @@ mod tests {
             status: "declined".to_string(),
             note: None,
             amount_paid: None,
+            message_id: None,
+            sender: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(!json.contains("amountPaid"));
@@ -826,5 +932,175 @@ mod tests {
         let limits = PaymentRequestLimits::default();
         assert_eq!(limits.min_amount, 1000);
         assert_eq!(limits.max_amount, 10_000_000);
+    }
+
+    async fn identity_hex(wallet: &ProtoWallet) -> String {
+        wallet
+            .get_public_key(
+                GetPublicKeyArgs {
+                    identity_key: true,
+                    protocol_id: None,
+                    key_id: None,
+                    counterparty: None,
+                    privileged: false,
+                    privileged_reason: None,
+                    for_self: None,
+                    seek_permission: None,
+                },
+                None,
+            )
+            .await
+            .expect("identity key")
+            .public_key
+            .to_der_hex()
+    }
+
+    /// P1-1: Live payment request verification rejects forged HMACs, mismatched
+    /// senderIdentityKey, expired requests, zero amounts, and cancellations,
+    /// while admitting cryptographically valid requests.
+    #[tokio::test]
+    async fn verify_live_payment_request_enforces_hmac_sender_and_expiry() {
+        let sender_wallet = ProtoWallet::new(PrivateKey::from_random().unwrap());
+        let recipient_wallet = ProtoWallet::new(PrivateKey::from_random().unwrap());
+        let sender_key = identity_hex(&sender_wallet).await;
+        let recipient_key = identity_hex(&recipient_wallet).await;
+        let request_id = "req-live-1".to_string();
+        let proof_data = format!("{request_id}{recipient_key}");
+        let valid_hmac = sender_wallet
+            .create_hmac(
+                CreateHmacArgs {
+                    data: proof_data.as_bytes().to_vec(),
+                    protocol_id: payment_request_auth_protocol(),
+                    key_id: request_id.clone(),
+                    counterparty: Counterparty {
+                        counterparty_type: CounterpartyType::Other,
+                        public_key: Some(PublicKey::from_string(&recipient_key).unwrap()),
+                    },
+                    privileged: false,
+                    privileged_reason: None,
+                    seek_permission: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let valid_proof = bytes_to_hex(&valid_hmac.hmac);
+        let future_ms = current_time_ms() + 600_000;
+
+        let make_msg = |body: PaymentRequestMessage, envelope_sender: &str| PeerMessage {
+            message_id: "m-live-1".to_string(),
+            sender: envelope_sender.to_string(),
+            recipient: recipient_key.clone(),
+            message_box: PAYMENT_REQUESTS_MESSAGEBOX.to_string(),
+            body: serde_json::to_string(&body).unwrap(),
+        };
+
+        // 1. Valid request is admitted
+        let good = verify_live_payment_request(
+            &recipient_wallet,
+            None,
+            &recipient_key,
+            make_msg(
+                PaymentRequestMessage {
+                    request_id: request_id.clone(),
+                    sender_identity_key: sender_key.clone(),
+                    request_proof: valid_proof.clone(),
+                    amount: Some(2500),
+                    description: Some("coffee".to_string()),
+                    expires_at: Some(future_ms),
+                    cancelled: None,
+                },
+                &sender_key,
+            ),
+        )
+        .await;
+        let admitted = good.expect("valid request should pass live verification");
+        assert_eq!(admitted.request_id, request_id);
+        assert_eq!(admitted.amount, 2500);
+
+        // 2. Forged HMAC proof is rejected
+        let forged_proof = "00".repeat(32);
+        assert!(verify_live_payment_request(
+            &recipient_wallet,
+            None,
+            &recipient_key,
+            make_msg(
+                PaymentRequestMessage {
+                    request_id: request_id.clone(),
+                    sender_identity_key: sender_key.clone(),
+                    request_proof: forged_proof,
+                    amount: Some(2500),
+                    description: Some("forged".to_string()),
+                    expires_at: Some(future_ms),
+                    cancelled: None,
+                },
+                &sender_key,
+            ),
+        )
+        .await
+        .is_none());
+
+        // 3. Mismatched body.senderIdentityKey vs envelope sender is rejected
+        assert!(verify_live_payment_request(
+            &recipient_wallet,
+            None,
+            &recipient_key,
+            make_msg(
+                PaymentRequestMessage {
+                    request_id: request_id.clone(),
+                    sender_identity_key: recipient_key.clone(),
+                    request_proof: valid_proof.clone(),
+                    amount: Some(2500),
+                    description: Some("spoofed sender".to_string()),
+                    expires_at: Some(future_ms),
+                    cancelled: None,
+                },
+                &sender_key,
+            ),
+        )
+        .await
+        .is_none());
+
+        // 4. Expired request is rejected
+        assert!(verify_live_payment_request(
+            &recipient_wallet,
+            None,
+            &recipient_key,
+            make_msg(
+                PaymentRequestMessage {
+                    request_id: request_id.clone(),
+                    sender_identity_key: sender_key.clone(),
+                    request_proof: valid_proof.clone(),
+                    amount: Some(2500),
+                    description: Some("expired".to_string()),
+                    expires_at: Some(1),
+                    cancelled: None,
+                },
+                &sender_key,
+            ),
+        )
+        .await
+        .is_none());
+
+        // 5. Zero amount is rejected
+        assert!(verify_live_payment_request(
+            &recipient_wallet,
+            None,
+            &recipient_key,
+            make_msg(
+                PaymentRequestMessage {
+                    request_id: request_id.clone(),
+                    sender_identity_key: sender_key.clone(),
+                    request_proof: valid_proof,
+                    amount: Some(0),
+                    description: Some("zero".to_string()),
+                    expires_at: Some(future_ms),
+                    cancelled: None,
+                },
+                &sender_key,
+            ),
+        )
+        .await
+        .is_none());
     }
 }

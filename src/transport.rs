@@ -128,6 +128,56 @@ pub(crate) trait HttpTransport: Send + Sync {
     ) -> Result<RelayResponse, MessageBoxError>;
 }
 
+/// Classify a `bsv-sdk` `AuthFetch` error into a `MessageBoxError`.
+///
+/// Published `bsv-sdk 0.8.0` rejects unsigned HTTP 429 responses (such as
+/// per-IP edge rate limits) as `AuthError::TransportError("HTTP 429 ...")`
+/// rather than returning a response struct. Recognizing that transport error
+/// here maps it to [`MessageBoxError::RateLimited`] so [`RateGate`] engages
+/// immediately instead of retry-looping or misclassifying as an auth failure.
+pub(crate) fn classify_auth_fetch_error(err: &str) -> MessageBoxError {
+    if is_unsigned_429_error(err) {
+        let retry_after = extract_retry_after_seconds(err)
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_RETRY_AFTER)
+            .clamp(DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER);
+        return MessageBoxError::RateLimited {
+            retry_after,
+            tier: None,
+        };
+    }
+    MessageBoxError::Auth(err.to_string())
+}
+
+fn is_unsigned_429_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("429 too many requests")
+}
+
+fn extract_retry_after_seconds(err: &str) -> Option<u64> {
+    let lower = err.to_ascii_lowercase();
+    for marker in [
+        "retry-after:",
+        "retry-after=",
+        "retry_after:",
+        "retry_after=",
+    ] {
+        if let Some((_, rest)) = lower.split_once(marker) {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(secs) = digits.parse::<u64>() {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
 #[async_trait]
 impl<W> HttpTransport for AuthFetch<W>
 where
@@ -142,7 +192,7 @@ where
     ) -> Result<RelayResponse, MessageBoxError> {
         let response = AuthFetch::fetch(self, url, method, body, headers)
             .await
-            .map_err(|e| MessageBoxError::Auth(e.to_string()))?;
+            .map_err(|e| classify_auth_fetch_error(&e.to_string()))?;
         Ok(RelayResponse {
             status: response.status,
             headers: response.headers,
@@ -273,13 +323,35 @@ impl RateGate {
     }
 }
 
+/// Extract the canonical origin (`scheme://host[:port]`) for a URL.
+fn url_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => {
+            let mut out = format!(
+                "{}://{}",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or_default()
+            );
+            if let Some(port) = parsed.port() {
+                out.push(':');
+                out.push_str(&port.to_string());
+            }
+            out
+        }
+        Err(_) => normalize_host(trimmed),
+    }
+}
+
 /// The client's relay HTTP handle. Cheap to clone; background tasks hold one.
 #[derive(Clone)]
 pub(crate) struct RelayHttp {
     transport: Arc<dyn HttpTransport>,
     /// The relay identity pin, normalised. `None` trusts whichever server
-    /// answers.
+    /// answers (unless a per-origin pin in `server_identity_keys_by_host` matches).
     expected_server_key: Option<String>,
+    /// Per-origin expected relay identity keys (canonical origin → lowercase hex).
+    server_identity_keys_by_host: HashMap<String, String>,
     /// With a pin, the client's own host: a request to any other URL is
     /// refused before it is sent.
     pinned_host: Option<String>,
@@ -297,6 +369,7 @@ impl RelayHttp {
         Self {
             transport,
             expected_server_key,
+            server_identity_keys_by_host: HashMap::new(),
             pinned_host: None,
             rate_gate: RateGate::default(),
             rate_limit_wait: DEFAULT_RATE_LIMIT_WAIT,
@@ -312,6 +385,18 @@ impl RelayHttp {
             pinned_host: Some(host),
             ..self
         }
+    }
+
+    /// Pin an expected server identity key for a specific host/origin without
+    /// disabling multi-host routing.
+    pub(crate) fn with_server_identity_key_for_host(
+        mut self,
+        host: &str,
+        server_key: String,
+    ) -> Self {
+        self.server_identity_keys_by_host
+            .insert(url_origin(host), normalize_identity_key(&server_key));
+        self
     }
 
     /// The same handle with a different rate-limit wait.
@@ -404,10 +489,12 @@ impl RelayHttp {
             .as_ref()
             .map(|_| HashMap::from([("content-type".to_string(), "application/json".to_string())]));
         let response = self.transport.fetch(url, method, body, headers).await?;
-        check_relay_identity(
-            self.expected_server_key.as_deref(),
-            response.server_identity_key.as_deref(),
-        )?;
+        let origin_key = self
+            .server_identity_keys_by_host
+            .get(&url_origin(url))
+            .map(String::as_str);
+        let expected_key = self.expected_server_key.as_deref().or(origin_key);
+        check_relay_identity(expected_key, response.server_identity_key.as_deref())?;
         Ok(response)
     }
 

@@ -3,6 +3,7 @@ pub mod client;
 pub mod delivery;
 pub mod encryption;
 pub mod error;
+pub mod host;
 pub mod host_resolution;
 pub mod http_ops;
 pub mod payment_requests;

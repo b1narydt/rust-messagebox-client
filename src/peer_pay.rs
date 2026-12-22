@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bsv::auth::utils::create_nonce;
@@ -6,7 +7,7 @@ use bsv::primitives::utils::from_hex;
 use bsv::remittance::types::PeerMessage;
 use bsv::script::templates::{ScriptTemplateLock, P2PKH};
 use bsv::wallet::interfaces::{
-    CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
+    BasketInsertion, CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
     InternalizeActionArgs, InternalizeOutput, Payment, SignActionArgs, WalletInterface,
 };
 use bsv::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol};
@@ -14,6 +15,50 @@ use bsv::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Pro
 use crate::client::MessageBoxClient;
 use crate::error::MessageBoxError;
 use crate::types::{IncomingPayment, PaymentCustomInstructions, PaymentToken};
+
+const MAX_BASKET_FIELD_BYTES: usize = 300;
+const MAX_BASKET_TAGS: usize = 16;
+const MAX_CUSTOM_INSTRUCTIONS_BYTES: usize = 4096;
+
+/// RAII guard preventing concurrent in-flight payment mutations (`accept_payment`,
+/// `reject_payment`, `fulfill_payment_request`, `decline_payment_request`) for the
+/// same message ID.
+pub(crate) struct PaymentMutationGuard {
+    active: Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl PaymentMutationGuard {
+    pub(crate) fn acquire(
+        active: &Arc<std::sync::Mutex<HashSet<String>>>,
+        message_id: &str,
+        operation: &str,
+    ) -> Result<Self, MessageBoxError> {
+        let key = message_id.to_string();
+        let inserted = active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if !inserted {
+            return Err(MessageBoxError::Validation(format!(
+                "Payment mutation ({operation}) already in progress for message {message_id}."
+            )));
+        }
+        Ok(Self {
+            active: Arc::clone(active),
+            key,
+        })
+    }
+}
+
+impl Drop for PaymentMutationGuard {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
 
 /// Notification delivery-payment wire shape used by current TS MessageBox clients.
 /// Kept local so the polling/list parser in `http_ops` can evolve independently.
@@ -32,6 +77,7 @@ struct NotificationPaymentOutput {
     #[serde(default, deserialize_with = "deserialize_notification_output_protocol")]
     protocol: NotificationOutputProtocol,
     payment_remittance: Option<NotificationPaymentRemittance>,
+    insertion_remittance: Option<NotificationInsertionRemittance>,
 }
 
 #[derive(Default)]
@@ -43,18 +89,26 @@ enum NotificationOutputProtocol {
 }
 
 impl NotificationOutputProtocol {
-    fn is_wallet_payment_compatible(&self) -> bool {
+    fn is_supported(&self) -> bool {
         match self {
             Self::Missing => true,
-            Self::Value(protocol) => protocol == "wallet payment",
+            Self::Value(protocol) => protocol == "wallet payment" || protocol == "basket insertion",
             Self::ExplicitNull => false,
         }
+    }
+
+    fn is_basket_insertion(&self) -> bool {
+        matches!(self, Self::Value(protocol) if protocol == "basket insertion")
     }
 
     fn unsupported_label(&self) -> Option<&str> {
         match self {
             Self::ExplicitNull => Some("null"),
-            Self::Value(protocol) if protocol != "wallet payment" => Some(protocol),
+            Self::Value(protocol)
+                if protocol != "wallet payment" && protocol != "basket insertion" =>
+            {
+                Some(protocol)
+            }
             Self::Missing | Self::Value(_) => None,
         }
     }
@@ -79,6 +133,27 @@ struct NotificationPaymentRemittance {
     derivation_prefix: Option<String>,
     derivation_suffix: Option<String>,
     sender_identity_key: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationInsertionRemittance {
+    basket: Option<String>,
+    custom_instructions: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+fn normalize_notification_basket_field(
+    value: String,
+    field: &str,
+) -> Result<String, MessageBoxError> {
+    let normalized = value.trim().to_lowercase();
+    if normalized.is_empty() || normalized.len() > MAX_BASKET_FIELD_BYTES {
+        return Err(MessageBoxError::Validation(format!(
+            "notification insertionRemittance.{field} must be nonempty and at most {MAX_BASKET_FIELD_BYTES} bytes"
+        )));
+    }
+    Ok(normalized)
 }
 
 impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
@@ -219,6 +294,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             transaction: tx,
             amount,
             output_index: None,
+            note: None,
+            paymail: None,
         })
     }
 
@@ -230,6 +307,23 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         recipient: &str,
         amount: u64,
     ) -> Result<String, MessageBoxError> {
+        self.send_payment_to_host(recipient, amount, None).await
+    }
+
+    /// Send a payment to `recipient`, optionally targeting an explicit MessageBox `host`
+    /// instead of overlay host resolution.
+    ///
+    /// Validates `host` against any pinned relay identity before creating a transaction
+    /// so a pinned client never mints a payment for a refused host.
+    pub async fn send_payment_to_host(
+        &self,
+        recipient: &str,
+        amount: u64,
+        host: Option<&str>,
+    ) -> Result<String, MessageBoxError> {
+        if let Some(explicit) = host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
         let token = self.create_payment_token(recipient, amount).await?;
         let token_json = serde_json::to_string(&token)?;
         self.send_message(
@@ -239,7 +333,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             false,
             false,
             None,
-            None,
+            host,
         )
         .await
     }
@@ -342,6 +436,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), MessageBoxError>>,
     {
+        let _guard = PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &payment.message_id,
+            "accept_payment",
+        )?;
         self.internalize_payment(payment).await?;
         acknowledge().await
     }
@@ -429,6 +528,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         A: FnOnce() -> AFut,
         AFut: std::future::Future<Output = Result<(), MessageBoxError>>,
     {
+        let _guard = PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &payment.message_id,
+            "reject_payment",
+        )?;
         if payment.token.amount < 2000 {
             return acknowledge().await;
         }
@@ -482,34 +586,23 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         Ok(payments)
     }
 
-    /// Acknowledge a notification message, internalizing any embedded delivery-fee payment.
+    /// Acknowledge a notification message, internalizing any embedded delivery-fee
+    /// or basket-insertion payment.
     ///
-    /// Ordering matches TS `@bsv/message-box-client` 2.5.1 (ts-stack #534): the relay
-    /// is the durability backstop, so a notification carrying a payment may leave the
-    /// relay only after the wallet has reported `accepted: true`.
+    /// Ordering matches TS `@bsv/message-box-client` 2.9.0: the relay is the durability
+    /// backstop, so a notification carrying a payment may leave the relay only after
+    /// the wallet has reported `accepted: true`.
     ///
+    /// - Supports both `"wallet payment"` (plus legacy omitted `protocol`) and
+    ///   `"basket insertion"` outputs atomically.
     /// - Body is not an object, lacks its own `message` member, or has no payment:
     ///   acknowledged without inspecting `payment`, returns `Ok(false)`.
     /// - Payment present but nothing internalizable (missing `tx`/`outputs`, or only
-    ///   unsupported output protocols such as `basket insertion`): **not** acknowledged,
-    ///   returns `Ok(false)`. Acknowledging would discard the payment.
+    ///   unsupported output protocols): **not** acknowledged, returns `Ok(false)`.
     /// - A malformed non-null `payment` member, transaction outside 1..=32 MiB,
-    ///   more than 101 outputs, invalid description or nested `paymentRemittance`,
-    ///   or a mixture of supported and unsupported output protocols: **not**
-    ///   acknowledged, returns `Err`.
-    /// - Internalize error, wallet declines, or an output cannot be built (missing
-    ///   required fields or non-compressed/invalid `senderIdentityKey`): **not**
-    ///   acknowledged, returns `Err`.
+    ///   more than 101 outputs, invalid description or remittance fields, or a mixture
+    ///   of supported and unsupported output protocols: **not** acknowledged, returns `Err`.
     /// - Stored and acknowledged: `Ok(true)`.
-    ///
-    /// Deliberate TS differences: outputs whose `protocol` field is absent are
-    /// admitted, and malformed/declined/internalize failures return `Err` rather
-    /// than resolving `false`. Both implementations retain the payment in these
-    /// failure cases. Endpoint and wire-schema compatibility are unchanged.
-    ///
-    /// One logical acknowledgement is attempted after the monetary step. This is
-    /// not a cross-host transaction: multi-host acknowledgement may partially
-    /// succeed because `acknowledge_message` succeeds when any host succeeds.
     pub async fn acknowledge_notification(
         &self,
         message: &PeerMessage,
@@ -593,16 +686,14 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             None => "MessageBox recipient payment".to_string(),
         };
 
-        let has_supported_output = outputs
-            .iter()
-            .any(|output| output.protocol.is_wallet_payment_compatible());
+        let has_supported_output = outputs.iter().any(|output| output.protocol.is_supported());
         if has_supported_output {
             if let Some(protocol) = outputs
                 .iter()
                 .find_map(|output| output.protocol.unsupported_label())
             {
                 return Err(MessageBoxError::Validation(format!(
-                    "notification payment mixes wallet-payment outputs with unsupported protocol `{protocol}`"
+                    "notification payment mixes supported outputs with unsupported protocol `{protocol}`"
                 )));
             }
         }
@@ -611,9 +702,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         let mut internalize_outputs = Vec::with_capacity(outputs.len());
         for o in outputs {
-            // Admit `protocol: "wallet payment"` AND a genuinely absent
-            // `protocol`; explicit null and other protocols stay unsupported.
-            if !o.protocol.is_wallet_payment_compatible() {
+            // Admit `"wallet payment"`, `"basket insertion"`, and genuinely absent `protocol`;
+            // explicit null and unknown protocols stay unsupported.
+            if !o.protocol.is_supported() {
                 continue;
             }
             let output_index = o.output_index.ok_or_else(|| {
@@ -621,6 +712,64 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     "notification payment output is missing outputIndex".into(),
                 )
             })?;
+
+            if o.protocol.is_basket_insertion() {
+                if o.payment_remittance.is_some() {
+                    return Err(MessageBoxError::Validation(
+                        "notification basket-insertion output must not contain paymentRemittance"
+                            .into(),
+                    ));
+                }
+                let insertion = o.insertion_remittance.ok_or_else(|| {
+                    MessageBoxError::Validation(
+                        "notification basket-insertion output is missing insertionRemittance"
+                            .into(),
+                    )
+                })?;
+                let basket = normalize_notification_basket_field(
+                    insertion.basket.ok_or_else(|| {
+                        MessageBoxError::Validation(
+                            "notification insertionRemittance is missing basket".into(),
+                        )
+                    })?,
+                    "basket",
+                )?;
+                if insertion
+                    .custom_instructions
+                    .as_ref()
+                    .is_some_and(|v| v.len() > MAX_CUSTOM_INSTRUCTIONS_BYTES)
+                {
+                    return Err(MessageBoxError::Validation(format!(
+                        "notification insertionRemittance.customInstructions exceeds {MAX_CUSTOM_INSTRUCTIONS_BYTES} bytes"
+                    )));
+                }
+                let raw_tags = insertion.tags.unwrap_or_default();
+                if raw_tags.len() > MAX_BASKET_TAGS {
+                    return Err(MessageBoxError::Validation(format!(
+                        "notification insertionRemittance.tags exceeds {MAX_BASKET_TAGS} entries"
+                    )));
+                }
+                let mut tags = Vec::with_capacity(raw_tags.len());
+                for tag in raw_tags {
+                    tags.push(normalize_notification_basket_field(tag, "tags")?);
+                }
+                internalize_outputs.push(InternalizeOutput::BasketInsertion {
+                    output_index,
+                    insertion: BasketInsertion {
+                        basket,
+                        custom_instructions: insertion.custom_instructions,
+                        tags,
+                    },
+                });
+                continue;
+            }
+
+            if o.insertion_remittance.is_some() {
+                return Err(MessageBoxError::Validation(
+                    "notification wallet-payment output must not contain insertionRemittance"
+                        .into(),
+                ));
+            }
             let remittance = o.payment_remittance.ok_or_else(|| {
                 MessageBoxError::Validation(
                     "notification wallet-payment output is missing paymentRemittance".into(),
@@ -810,6 +959,8 @@ mod tests {
                     transaction: vec![1, 2, 3],
                     amount,
                     output_index: None,
+                    note: None,
+                    paymail: None,
                 },
                 sender: self.identity_hex().await,
                 message_id: "payment-1".to_string(),
@@ -1255,6 +1406,8 @@ mod tests {
             transaction: vec![0xde, 0xad, 0xbe, 0xef],
             amount: 5000,
             output_index: None,
+            note: None,
+            paymail: None,
         };
 
         let incoming = IncomingPayment {
@@ -1497,9 +1650,8 @@ mod tests {
         }
     }
 
-    /// TS 2.5.1 parity: a payment the client cannot store stays on the relay.
-    /// Basket-insertion outputs are contract-valid but not yet supported, so the
-    /// message must not be acknowledged — acknowledging discards the payment.
+    /// TS 2.9.0 parity: a payment carrying only an unknown protocol stays on the
+    /// relay unacknowledged so value is never discarded.
     #[tokio::test]
     async fn acknowledge_notification_keeps_unsupported_payment_queued() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1513,7 +1665,7 @@ mod tests {
             bsv::services::overlay_tools::Network::Mainnet,
         );
         let message = PeerMessage {
-            message_id: "notification-with-basket-output".to_string(),
+            message_id: "notification-with-unknown-output".to_string(),
             sender: sender_identity_key.clone(),
             recipient: "recipient".to_string(),
             message_box: "notifications".to_string(),
@@ -1523,8 +1675,7 @@ mod tests {
                     "tx": [1, 2, 3],
                     "outputs": [{
                         "outputIndex": 0,
-                        "protocol": "basket insertion",
-                        "insertionRemittance": { "basket": "notifications" },
+                        "protocol": "unknown protocol",
                     }],
                 },
             })
@@ -1545,6 +1696,81 @@ mod tests {
             !acknowledged.load(Ordering::SeqCst),
             "a payment with no internalizable outputs must stay on the relay"
         );
+    }
+
+    /// Issue #12 item 3: basket insertion notification outputs are internalized
+    /// atomically and acknowledged once the wallet accepts.
+    #[tokio::test]
+    async fn acknowledge_notification_internalizes_basket_insertion_and_mixed_outputs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let wallet = ArcWallet::internalize_answering(true);
+        let sender_identity_key = wallet.identity_hex().await;
+        let observed_wallet = wallet.clone();
+        let client = client_for(wallet);
+        let message = PeerMessage {
+            message_id: "notification-with-basket-and-wallet".to_string(),
+            sender: sender_identity_key.clone(),
+            recipient: "recipient".to_string(),
+            message_box: "notifications".to_string(),
+            body: serde_json::json!({
+                "message": {},
+                "payment": {
+                    "tx": [1, 2, 3],
+                    "outputs": [
+                        {
+                            "outputIndex": 0,
+                            "protocol": "wallet payment",
+                            "paymentRemittance": {
+                                "derivationPrefix": "BAU=",
+                                "derivationSuffix": "Bgc=",
+                                "senderIdentityKey": sender_identity_key,
+                            },
+                        },
+                        {
+                            "outputIndex": 1,
+                            "protocol": "basket insertion",
+                            "insertionRemittance": {
+                                "basket": " Notifications ",
+                                "customInstructions": "{\"kind\":\"alert\"}",
+                                "tags": [" Urgent "]
+                            }
+                        }
+                    ],
+                },
+            })
+            .to_string(),
+        };
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let acknowledged_by_relay = Arc::clone(&acknowledged);
+
+        let result = client
+            .acknowledge_notification_with_ack(&message, move || async move {
+                acknowledged_by_relay.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+
+        assert!(result.expect("mixed wallet + basket insertion should succeed"));
+        assert!(acknowledged.load(Ordering::SeqCst));
+        let obs = observed_wallet.internalize_observations();
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].0.outputs.len(), 2);
+        match &obs[0].0.outputs[1] {
+            InternalizeOutput::BasketInsertion {
+                output_index,
+                insertion,
+            } => {
+                assert_eq!(*output_index, 1);
+                assert_eq!(insertion.basket, "notifications");
+                assert_eq!(insertion.tags, vec!["urgent".to_string()]);
+                assert_eq!(
+                    insertion.custom_instructions.as_deref(),
+                    Some("{\"kind\":\"alert\"}")
+                );
+            }
+            other => panic!("expected BasketInsertion output, got {other:?}"),
+        }
     }
 
     /// A notification payment is an atomic unit for this client. If any output
@@ -1580,7 +1806,7 @@ mod tests {
                         },
                         {
                             "outputIndex": 1,
-                            "protocol": "basket insertion"
+                            "protocol": "unknown protocol"
                         }
                     ],
                 },
@@ -1598,7 +1824,7 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(MessageBoxError::Validation(ref m)) if m.contains("basket insertion")),
+            matches!(result, Err(MessageBoxError::Validation(ref m)) if m.contains("unknown protocol")),
             "unsupported protocol must surface clearly, got {result:?}"
         );
         assert!(
@@ -1606,6 +1832,35 @@ mod tests {
             "supported outputs must not be partially internalized"
         );
         assert!(!acknowledged.load(Ordering::SeqCst));
+    }
+
+    /// P2-6: Concurrent payment mutations on the same message_id are rejected
+    /// while the first mutation is in flight, then permitted again once released.
+    #[tokio::test]
+    async fn payment_mutation_guard_blocks_concurrent_duplicate_mutations() {
+        let wallet = ArcWallet::internalize_answering(true);
+        let client = client_for(wallet);
+        let guard = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            "msg-dup",
+            "accept_payment",
+        )
+        .expect("first guard acquires");
+        let err = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            "msg-dup",
+            "reject_payment",
+        )
+        .err()
+        .expect("duplicate in-flight mutation must be rejected");
+        assert!(matches!(err, MessageBoxError::Validation(_)));
+        drop(guard);
+        let _reacquired = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            "msg-dup",
+            "accept_payment",
+        )
+        .expect("guard can be re-acquired after drop");
     }
 
     #[tokio::test]

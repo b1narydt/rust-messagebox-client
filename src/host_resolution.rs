@@ -118,19 +118,118 @@ async fn build_advertisement_unlock_script<W: WalletInterface + ?Sized>(
 // MessageBoxClient impl — host resolution methods
 // ---------------------------------------------------------------------------
 
+/// Maximum number of overlay outputs inspected per `query_advertisements` call (TS parity).
+const MAX_ADVERTISEMENT_OUTPUTS: usize = 50;
+/// Maximum cumulative BEEF bytes accepted per `query_advertisements` call (1 MiB, TS parity).
+const MAX_ADVERTISEMENT_BEEF_BYTES: usize = 1024 * 1024;
+/// Maximum PushDrop signature field length in bytes (TS parity).
+const MAX_ADVERTISEMENT_SIGNATURE_BYTES: usize = 80;
+
+/// Decode, cryptographically verify, and SSRF-filter a single PushDrop host advertisement output.
+///
+/// Matches TS `@bsv/message-box-client` `queryAdvertisements` verification:
+/// - `fields.len() == 3` (`[identityKey(33B), hostUtf8(1..=2048B), signature(1..=80B)]`)
+/// - `fields[0]` matches `requested_identity_key` (lowercase hex)
+/// - `ProtoWallet::anyone().verify_signature` verifies `fields[2]` over `[fields[0], fields[1]].concat()`
+///   under protocol `[1, "messagebox advertisement"]`, keyID `"1"`, counterparty `requested_identity_key`
+/// - `host` passes [`crate::host::normalize_overlay_message_box_host`] (strict public HTTPS)
+pub(crate) async fn decode_verified_advertisement_output(
+    requested_identity_key: &str,
+    beef: &[u8],
+    output_index: u32,
+) -> Option<AdvertisementToken> {
+    use bsv::primitives::public_key::PublicKey;
+    use bsv::wallet::interfaces::VerifySignatureArgs;
+    use bsv::wallet::proto_wallet::ProtoWallet;
+
+    if beef.is_empty() {
+        return None;
+    }
+
+    let requested_lower = requested_identity_key.trim().to_ascii_lowercase();
+    let counterparty_pk = PublicKey::from_string(&requested_lower).ok()?;
+
+    let beef_hex = hex::encode(beef);
+    let tx = Transaction::from_beef(&beef_hex).ok()?;
+    let idx = output_index as usize;
+    if idx >= tx.outputs.len() {
+        return None;
+    }
+
+    let script = &tx.outputs[idx].locking_script;
+    let pd = decode_push_drop(script).ok()?;
+
+    if pd.fields.len() != 3 {
+        return None;
+    }
+    let id_key_buf = &pd.fields[0];
+    let host_buf = &pd.fields[1];
+    let sig_buf = &pd.fields[2];
+
+    if id_key_buf.len() != 33
+        || hex::encode(id_key_buf) != requested_lower
+        || host_buf.is_empty()
+        || host_buf.len() > crate::host::MAX_MESSAGE_BOX_HOST_LENGTH
+        || sig_buf.is_empty()
+        || sig_buf.len() > MAX_ADVERTISEMENT_SIGNATURE_BYTES
+    {
+        return None;
+    }
+
+    let raw_host = String::from_utf8(host_buf.clone()).ok()?;
+    let normalized_host = crate::host::normalize_overlay_message_box_host(&raw_host).ok()?;
+
+    let mut signed_data = Vec::with_capacity(id_key_buf.len() + host_buf.len());
+    signed_data.extend_from_slice(id_key_buf);
+    signed_data.extend_from_slice(host_buf);
+
+    let anyone_wallet = ProtoWallet::anyone();
+    let verified = anyone_wallet
+        .verify_signature(
+            VerifySignatureArgs {
+                data: Some(signed_data),
+                hash_to_directly_verify: None,
+                signature: sig_buf.clone(),
+                protocol_id: Protocol {
+                    security_level: 1,
+                    protocol: "messagebox advertisement".to_string(),
+                },
+                key_id: "1".to_string(),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Other,
+                    public_key: Some(counterparty_pk),
+                },
+                for_self: Some(false),
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            None,
+        )
+        .await
+        .ok()?;
+    if !verified.valid {
+        return None;
+    }
+
+    let txid = tx.id().ok()?;
+    Some(AdvertisementToken {
+        host: normalized_host,
+        txid,
+        output_index,
+        locking_script: script.to_hex(),
+        beef: beef.to_vec(),
+    })
+}
+
 impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// Query the `ls_messagebox` overlay service for host advertisement tokens.
     ///
-    /// Returns all matching `AdvertisementToken`s. Malformed outputs are silently
-    /// skipped. The ENTIRE method is wrapped in error recovery that returns an empty
-    /// Vec — matching the TypeScript `queryAdvertisements` which wraps everything in
-    /// try/catch and returns `[]` on any error, including overlay unreachability.
-    ///
-    /// TS parity:
-    /// ```typescript
-    /// } catch (err) { Logger.error('failed:', err); }
-    /// return hosts  // always returns, never throws
-    /// ```
+    /// Returns all matching, signature-verified, SSRF-checked `AdvertisementToken`s.
+    /// Malformed or unsafe outputs are silently skipped. The ENTIRE method is
+    /// wrapped in error recovery that returns an empty Vec — matching the
+    /// TypeScript `queryAdvertisements` which wraps everything in try/catch and
+    /// returns `[]` on any error, including overlay unreachability.
     pub async fn query_advertisements(
         &self,
         identity_key: Option<&str>,
@@ -150,16 +249,14 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         host: Option<&str>,
     ) -> Result<Vec<AdvertisementToken>, MessageBoxError> {
         let ik = match identity_key {
-            Some(k) => k.to_string(),
-            None => self.get_identity_key().await?,
+            Some(k) => k.trim().to_ascii_lowercase(),
+            None => self.get_identity_key().await?.to_ascii_lowercase(),
         };
 
         let mut query_obj = serde_json::json!({ "identityKey": ik });
         if let Some(h) = host {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                query_obj["host"] = serde_json::Value::String(trimmed.to_string());
-            }
+            let normalized = crate::host::normalize_overlay_message_box_host(h)?;
+            query_obj["host"] = serde_json::Value::String(normalized);
         }
 
         let question = LookupQuestion {
@@ -189,50 +286,24 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         let mut tokens = Vec::new();
 
         if let LookupAnswer::OutputList { outputs } = answer {
+            if outputs.len() > MAX_ADVERTISEMENT_OUTPUTS {
+                return Err(MessageBoxError::Overlay(format!(
+                    "overlay lookup returned {} outputs (max {MAX_ADVERTISEMENT_OUTPUTS})",
+                    outputs.len()
+                )));
+            }
+            let mut total_beef_bytes: usize = 0;
             for output in outputs {
-                // Convert BEEF bytes to hex string — Transaction::from_beef takes &str hex
-                let beef_hex = hex::encode(&output.beef);
-                let tx = match Transaction::from_beef(&beef_hex) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-
-                let idx = output.output_index as usize;
-                if idx >= tx.outputs.len() {
-                    continue;
+                total_beef_bytes = total_beef_bytes.saturating_add(output.beef.len());
+                if total_beef_bytes > MAX_ADVERTISEMENT_BEEF_BYTES {
+                    return Ok(vec![]);
                 }
-
-                let script = &tx.outputs[idx].locking_script;
-                let pd = match decode_push_drop(script) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-
-                if pd.fields.len() < 2 {
-                    continue;
+                if let Some(token) =
+                    decode_verified_advertisement_output(&ik, &output.beef, output.output_index)
+                        .await
+                {
+                    tokens.push(token);
                 }
-
-                let host_url = match String::from_utf8(pd.fields[1].clone()) {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
-
-                // TS does NOT filter by protocol or hostname — all valid PushDrop
-                // hosts are returned. This allows local dev with http://localhost.
-
-                // tx.id() returns Result<String> with no argument (unlike TS)
-                let txid = match tx.id() {
-                    Ok(id) => id,
-                    Err(_) => continue,
-                };
-
-                tokens.push(AdvertisementToken {
-                    host: host_url,
-                    txid,
-                    output_index: output.output_index,
-                    locking_script: script.to_hex(),
-                    beef: output.beef,
-                });
             }
         }
 
@@ -278,12 +349,13 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// signed.
     pub async fn anoint_host(&self, host: &str) -> Result<String, MessageBoxError> {
         let host = self.relay_host(Some(host))?;
+        let normalized_host = crate::host::normalize_message_box_host(host)?;
         let identity_key = self.get_identity_key().await?;
 
         // fields[0] = raw identity key bytes (hex-decoded per Pitfall 3)
         let id_key_bytes = hex::decode(&identity_key)
             .map_err(|e| MessageBoxError::Overlay(format!("hex decode identity key: {e}")))?;
-        let host_bytes = host.as_bytes().to_vec();
+        let host_bytes = normalized_host.as_bytes().to_vec();
 
         // bsv-sdk 0.3: PushDrop is wallet-driven, so it derives the locking key and
         // appends the signature field itself — with the SAME (protocol, keyID,

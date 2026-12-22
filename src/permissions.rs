@@ -860,10 +860,8 @@ mod tests {
         let message_box = "inbox";
         let sender = Some("03sender");
 
-        let mut url = format!(
-            "{}/permissions/get?recipient={}&messageBox={}",
-            host, recipient, message_box
-        );
+        let mut url =
+            format!("{host}/permissions/get?recipient={recipient}&messageBox={message_box}");
         if let Some(s) = sender {
             url.push_str(&format!("&sender={s}"));
         }
@@ -891,10 +889,8 @@ mod tests {
         let message_box = "inbox";
         let sender: Option<&str> = None;
 
-        let mut url = format!(
-            "{}/permissions/get?recipient={}&messageBox={}",
-            host, recipient, message_box
-        );
+        let mut url =
+            format!("{host}/permissions/get?recipient={recipient}&messageBox={message_box}");
         if let Some(s) = sender {
             url.push_str(&format!("&sender={s}"));
         }
@@ -912,7 +908,7 @@ mod tests {
         let host = "https://example.com";
         let message_box = Some("notifications");
 
-        let mut url = format!("{}/permissions/list", host);
+        let mut url = format!("{host}/permissions/list");
         let mut params: Vec<String> = Vec::new();
 
         // CRITICAL: snake_case key
@@ -926,13 +922,11 @@ mod tests {
 
         assert!(
             url.contains("message_box=notifications"),
-            "must use snake_case message_box key: {}",
-            url
+            "must use snake_case message_box key: {url}"
         );
         assert!(
             !url.contains("messageBox"),
-            "must NOT use camelCase messageBox in list endpoint: {}",
-            url
+            "must NOT use camelCase messageBox in list endpoint: {url}"
         );
     }
 
@@ -940,7 +934,7 @@ mod tests {
     #[test]
     fn quote_url_uses_camel_case_message_box_param() {
         let host = "https://example.com";
-        let url = format!("{}/permissions/quote?recipient=03r&messageBox=inbox", host);
+        let url = format!("{host}/permissions/quote?recipient=03r&messageBox=inbox");
         assert!(
             url.contains("messageBox=inbox"),
             "quote endpoint uses camelCase"

@@ -203,8 +203,8 @@ async fn ws_pin_refuses_a_relay_that_proves_another_key() {
 
     let pinned_elsewhere = client(&relay.url).with_expected_relay_key(identity_of(OTHER_KEY).await);
     match within(pinned_elsewhere.join_room("inbox")).await {
-        Err(MessageBoxError::RelayIdentityMismatch { observed, .. }) => {
-            assert_eq!(observed.as_deref(), Some(server_key.as_str()));
+        Err(MessageBoxError::RelayIdentityMismatch(m)) => {
+            assert_eq!(m.observed.as_deref(), Some(server_key.as_str()));
         }
         other => panic!("expected RelayIdentityMismatch, got {other:?}"),
     }
@@ -274,7 +274,7 @@ async fn a_pinned_live_send_stops_at_a_relay_that_proves_another_key() {
     ))
     .await;
     assert!(
-        matches!(result, Err(MessageBoxError::RelayIdentityMismatch { .. })),
+        matches!(result, Err(MessageBoxError::RelayIdentityMismatch(_))),
         "{result:?}"
     );
     assert!(
@@ -311,7 +311,7 @@ async fn a_pinned_client_uses_no_socket_for_another_host() {
     let other = "http://127.0.0.1:9";
     let connected = within(sender.initialize_connection(Some(other))).await;
     assert!(
-        matches!(connected, Err(MessageBoxError::RelayHostRefused { .. })),
+        matches!(connected, Err(MessageBoxError::RelayHostRefused(_))),
         "{connected:?}"
     );
     let sent = within(sender.send_live_message(
@@ -325,7 +325,7 @@ async fn a_pinned_client_uses_no_socket_for_another_host() {
     ))
     .await;
     assert!(
-        matches!(sent, Err(MessageBoxError::RelayHostRefused { .. })),
+        matches!(sent, Err(MessageBoxError::RelayHostRefused(_))),
         "{sent:?}"
     );
     assert!(http.sent().is_empty(), "sent over HTTP: {:?}", http.sent());
@@ -346,10 +346,7 @@ async fn ws_send_emits_nothing_while_the_relay_is_held() {
     let sender = client(&relay.url).with_rate_limit_wait(Duration::ZERO);
     sender.http.hold_for_rate_limit(
         &relay.url,
-        &MessageBoxError::RateLimited {
-            retry_after: Duration::from_secs(60),
-            tier: None,
-        },
+        &MessageBoxError::rate_limited(Duration::from_secs(60), None),
     );
 
     let result = within(sender.send_live_message(
@@ -363,7 +360,7 @@ async fn ws_send_emits_nothing_while_the_relay_is_held() {
     ))
     .await;
     assert!(
-        matches!(result, Err(MessageBoxError::RateLimited { .. })),
+        matches!(result, Err(MessageBoxError::RateLimited(_))),
         "{result:?}"
     );
     assert!(
@@ -388,10 +385,7 @@ async fn a_live_send_and_its_fallback_share_one_rate_deadline() {
     let sender = client(&relay.url)
         .with_rate_limit_wait(Duration::from_millis(1500))
         .with_transport(http.clone());
-    let held = MessageBoxError::RateLimited {
-        retry_after: Duration::from_secs(1),
-        tier: None,
-    };
+    let held = MessageBoxError::rate_limited(Duration::from_secs(1), None);
     sender.http.hold_for_rate_limit(&relay.url, &held);
 
     let result = within(sender.send_live_message(
@@ -405,7 +399,7 @@ async fn a_live_send_and_its_fallback_share_one_rate_deadline() {
     ))
     .await;
     assert!(
-        matches!(result, Err(MessageBoxError::RateLimited { .. })),
+        matches!(result, Err(MessageBoxError::RateLimited(_))),
         "{result:?}"
     );
     assert!(
@@ -473,7 +467,7 @@ async fn a_live_send_spends_the_budget_of_the_relay_its_socket_serves() {
 
     let second = within(send("id-b")).await;
     assert!(
-        matches!(second, Err(MessageBoxError::RateLimited { .. })),
+        matches!(second, Err(MessageBoxError::RateLimited(_))),
         "{second:?}"
     );
     assert!(relay.settled_send().await.is_none(), "sent to a held relay");
@@ -554,6 +548,7 @@ async fn a_reconnect_fails_the_sends_waiting_on_the_old_socket() {
         &sender.on_live_status,
         &sender.ws_connections,
         &sender.ws_dial_lock,
+        &sender.reconnect_active,
         &dial,
         true,
     ))
@@ -632,8 +627,8 @@ async fn a_pinned_ws_provider_answers_only_the_pinned_relay() {
         .with_expected_relay_key(&other_key);
     for pinned_elsewhere in [pin_then_provider, provider_then_pin] {
         match within(pinned_elsewhere.join_room("inbox")).await {
-            Err(MessageBoxError::RelayIdentityMismatch { observed, .. }) => {
-                assert_eq!(observed.as_deref(), Some(server_key.as_str()));
+            Err(MessageBoxError::RelayIdentityMismatch(m)) => {
+                assert_eq!(m.observed.as_deref(), Some(server_key.as_str()));
             }
             other => panic!("expected RelayIdentityMismatch, got {other:?}"),
         }
@@ -674,8 +669,8 @@ async fn a_pinned_ws_handshake_proves_nothing_to_another_relay() {
     let pinned = MessageBoxClient::new(relay.url.clone(), wallet, None, Network::Local)
         .with_expected_relay_key(identity_of(OTHER_KEY).await);
     match within(pinned.join_room("inbox")).await {
-        Err(MessageBoxError::RelayIdentityMismatch { observed, .. }) => {
-            assert_eq!(observed.as_deref(), Some(server_key.as_str()));
+        Err(MessageBoxError::RelayIdentityMismatch(m)) => {
+            assert_eq!(m.observed.as_deref(), Some(server_key.as_str()));
         }
         other => panic!("expected RelayIdentityMismatch, got {other:?}"),
     }
@@ -806,7 +801,7 @@ async fn a_pinned_client_handshakes_again_after_a_refusal() {
 
     let refused = within(pinned.http.fetch_raw(&list, "POST", Some(b"{}".to_vec()))).await;
     assert!(
-        matches!(refused, Err(MessageBoxError::RelayIdentityMismatch { .. })),
+        matches!(refused, Err(MessageBoxError::RelayIdentityMismatch(_))),
         "{refused:?}"
     );
     assert_eq!(requests.load(Ordering::SeqCst), 0);
@@ -840,8 +835,8 @@ async fn a_pinned_send_never_reaches_a_relay_that_proves_another_key() {
     };
 
     match send(identity_of(OTHER_KEY).await).await {
-        Err(MessageBoxError::RelayIdentityMismatch { observed, .. }) => {
-            assert_eq!(observed.as_deref(), Some(server_key.as_str()));
+        Err(MessageBoxError::RelayIdentityMismatch(m)) => {
+            assert_eq!(m.observed.as_deref(), Some(server_key.as_str()));
         }
         other => panic!("expected RelayIdentityMismatch, got {other:?}"),
     }
@@ -873,8 +868,8 @@ async fn a_pinned_ws_client_signs_nothing_for_another_relay() {
     let pinned = MessageBoxClient::new(relay.url.clone(), wallet.clone(), None, Network::Local)
         .with_expected_relay_key(identity_of(OTHER_KEY).await);
     match within(pinned.join_room("inbox")).await {
-        Err(MessageBoxError::RelayIdentityMismatch { observed, .. }) => {
-            assert_eq!(observed.as_deref(), Some(server_key.as_str()));
+        Err(MessageBoxError::RelayIdentityMismatch(m)) => {
+            assert_eq!(m.observed.as_deref(), Some(server_key.as_str()));
         }
         other => panic!("expected RelayIdentityMismatch, got {other:?}"),
     }

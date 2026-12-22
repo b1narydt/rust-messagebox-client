@@ -50,10 +50,7 @@ pub(crate) struct PinnedWallet<W> {
 
 impl<W> PinnedWallet<W> {
     pub(crate) fn new(inner: W, pin: Option<String>) -> Self {
-        let token: String = rand::random::<[u8; 16]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let token = hex::encode(rand::random::<[u8; 16]>());
         let marker = format!("the relay pin [{token}] refuses server ").into();
         Self { inner, pin, marker }
     }
@@ -101,10 +98,7 @@ impl<W> PinnedWallet<W> {
         if peer.is_empty() {
             return error;
         }
-        MessageBoxError::RelayIdentityMismatch {
-            expected: pin.clone(),
-            observed: Some(normalize_identity_key(&peer)),
-        }
+        MessageBoxError::relay_identity_mismatch(pin.clone(), Some(normalize_identity_key(&peer)))
     }
 
     /// `provider`, refusing without calling it any verifier but the pinned
@@ -393,7 +387,7 @@ where
             Ok(answer) => return Ok(answer),
             Err(e) => self.wallet.classify(e),
         };
-        if matches!(error, MessageBoxError::RelayIdentityMismatch { .. }) {
+        if matches!(error, MessageBoxError::RelayIdentityMismatch(_)) {
             let mut current = self.fetch.write().unwrap_or_else(|p| p.into_inner());
             // Another request may have replaced it already.
             if Arc::ptr_eq(&current, &fetch) {
@@ -401,6 +395,119 @@ where
             }
         }
         Err(error)
+    }
+}
+
+/// Maximum number of per-origin [`PinnedFetch`] instances cached by
+/// [`OriginPinnedFetch`].
+const MAX_ORIGIN_FETCHERS: usize = 64;
+
+type OriginFetchMap<W> = HashMap<(String, String), Arc<PinnedFetch<W>>>;
+
+/// Multi-host `AuthFetch` transport that routes any origin with an explicit or
+/// TOFU relay identity pin through a dedicated [`PinnedFetch`] backed by
+/// [`PinnedWallet`].
+///
+/// This enforces identity pinning **before** `AuthFetch` signs a request,
+/// proves certificates, or attempts a 402 payment, even when global
+/// single-host pinning is not active.
+pub(crate) struct OriginPinnedFetch<W>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    wallet: W,
+    explicit_pins: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    tofu_pins: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    pinned_fetches: std::sync::RwLock<OriginFetchMap<W>>,
+    default_fetch: Arc<AuthFetch<W>>,
+}
+
+impl<W> OriginPinnedFetch<W>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    pub(crate) fn new(
+        wallet: W,
+        explicit_pins: Arc<std::sync::RwLock<HashMap<String, String>>>,
+        tofu_pins: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    ) -> Self {
+        let default_fetch = Arc::new(AuthFetch::new(wallet.clone()));
+        Self {
+            wallet,
+            explicit_pins,
+            tofu_pins,
+            pinned_fetches: std::sync::RwLock::new(HashMap::new()),
+            default_fetch,
+        }
+    }
+
+    fn expected_pin_for_origin(&self, origin: &str) -> Option<String> {
+        if let Some(pin) = self
+            .explicit_pins
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(origin)
+            .cloned()
+        {
+            return Some(pin);
+        }
+        self.tofu_pins
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(origin)
+            .cloned()
+    }
+
+    fn pinned_fetch_for(&self, origin: String, pin: String) -> Arc<PinnedFetch<W>> {
+        let key = (origin, pin.clone());
+        if let Some(existing) = self
+            .pinned_fetches
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return existing;
+        }
+        let mut cache = self
+            .pinned_fetches
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = cache.get(&key).cloned() {
+            return existing;
+        }
+        if cache.len() >= MAX_ORIGIN_FETCHERS {
+            if let Some(evict_key) = cache.keys().next().cloned() {
+                cache.remove(&evict_key);
+            }
+        }
+        let fetch = Arc::new(PinnedFetch::new(PinnedWallet::new(
+            self.wallet.clone(),
+            Some(pin),
+        )));
+        cache.insert(key, fetch.clone());
+        fetch
+    }
+}
+
+#[async_trait]
+impl<W> HttpTransport for OriginPinnedFetch<W>
+where
+    W: WalletInterface + Clone + Send + Sync + 'static,
+{
+    async fn fetch(
+        &self,
+        url: &str,
+        method: &str,
+        body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>,
+    ) -> Result<RelayResponse, MessageBoxError> {
+        let origin = crate::transport::url_origin(url);
+        if let Some(pin) = self.expected_pin_for_origin(&origin) {
+            let fetch = self.pinned_fetch_for(origin, pin);
+            return fetch.fetch(url, method, body, headers).await;
+        }
+        HttpTransport::fetch(self.default_fetch.as_ref(), url, method, body, headers).await
     }
 }
 
@@ -482,8 +589,8 @@ mod tests {
         match wallet.classify(MessageBoxError::Auth(format!(
             "handshake failed: {refused}"
         ))) {
-            MessageBoxError::RelayIdentityMismatch { observed, .. } => {
-                assert_eq!(observed, Some(server.to_der_hex()));
+            MessageBoxError::RelayIdentityMismatch(err) => {
+                assert_eq!(err.observed, Some(server.to_der_hex()));
             }
             other => panic!("expected the pin mismatch, got {other:?}"),
         }

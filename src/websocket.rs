@@ -42,6 +42,13 @@ use crate::types::{AuthenticatedPeerMessage, ServerPeerMessage, SocketOptions, W
 /// Maximum concurrent in-flight `joinRoom` emissions (matches TS room-join pacing).
 const MAX_CONCURRENT_ROOM_JOINS: usize = 16;
 
+/// Bounded capacity for inbound room delivery events (`sendMessage-*`).
+const ROOM_EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// Bounded capacity for inbound control/ack events (`sendMessageAck-*`,
+/// `messageFailed`, `joinFailed`, `joinedRoom`, and close drain).
+const CONTROL_EVENT_QUEUE_CAPACITY: usize = 128;
+
 /// Maximum time `close()` waits for already-queued inbound events to finish
 /// dispatching to subscribers before tearing down local state.
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -55,8 +62,8 @@ type SubscriptionMap = Arc<Mutex<HashMap<String, Vec<SubscriptionCallback>>>>;
 /// Callback invoked when the relay emits `joinFailed` for a room.
 pub(crate) type JoinFailedCallback = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
-/// Items queued onto the FIFO inbound dispatcher.
-enum DispatchItem {
+/// Control items queued onto the prioritized control lane of the dispatcher.
+enum ControlItem {
     Event(String, serde_json::Value),
     /// Sentinel used by [`MessageBoxWebSocket::close`] to flush already-queued
     /// inbound events to subscribers before clearing local subscription state.
@@ -144,7 +151,9 @@ impl AckWaiters {
                 tracing::warn!(%message_id, "relay ack for no pending send; ignored");
                 return;
             };
-            let (_, tx) = self.waiting.remove(&token).expect("token was just found");
+            let Some((_, tx)) = self.waiting.remove(&token) else {
+                return;
+            };
             let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let _ = tx.send(if status == "success" {
                 Ok(())
@@ -161,6 +170,62 @@ pub(crate) fn lock_waiters(waiters: &PendingAcks) -> std::sync::MutexGuard<'_, A
     waiters
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Invoke a subscriber callback with panic isolation so a buggy application
+/// handler cannot terminate the WebSocket dispatcher task.
+fn invoke_subscription_callback(cb: &SubscriptionCallback, msg: AuthenticatedPeerMessage) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(msg))) {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(panic = %detail, "WebSocket subscriber callback panicked; isolated");
+    }
+}
+
+/// Dispatch one inbound `sendMessage-{roomId}` payload to room subscribers.
+async fn dispatch_room_message<W: WalletInterface>(
+    event_name: &str,
+    data: serde_json::Value,
+    subscriptions: &SubscriptionMap,
+    wallet: &W,
+    originator: Option<&str>,
+) {
+    let Some(room_id) = event_name.strip_prefix("sendMessage-") else {
+        return;
+    };
+    let Ok(server_msg) = serde_json::from_value::<ServerPeerMessage>(data) else {
+        return;
+    };
+    let callbacks = {
+        let guard = subscriptions.lock().await;
+        guard.get(event_name).cloned().unwrap_or_default()
+    };
+    if callbacks.is_empty() {
+        return;
+    }
+    let outcome = encryption::try_decrypt_message_typed(
+        wallet,
+        &server_msg.body,
+        &server_msg.sender,
+        originator,
+    )
+    .await;
+    let authenticated_decrypt = outcome.is_authenticated();
+    let (recipient, message_box) = split_room_id(room_id);
+    let delivered = AuthenticatedPeerMessage {
+        message_id: server_msg.message_id,
+        sender: server_msg.sender,
+        recipient,
+        message_box,
+        body: outcome.into_body(),
+        authenticated_decrypt,
+    };
+    for cb in callbacks {
+        invoke_subscription_callback(&cb, delivered.clone());
+    }
 }
 
 /// The relay's answer to one live send, still to come.
@@ -243,10 +308,25 @@ pub struct MessageBoxWebSocket {
     joined_rooms: Arc<Mutex<HashSet<String>>>,
     /// Pacing semaphore for concurrent `join_room` calls.
     join_semaphore: Arc<Semaphore>,
-    /// Sender into the FIFO inbound dispatcher (used to flush before close).
-    event_tx: mpsc::UnboundedSender<DispatchItem>,
+    /// Bounded sender into the prioritized control lane (used to flush before close).
+    control_tx: mpsc::Sender<ControlItem>,
+    /// Background dispatcher task handle, aborted on close and Drop.
+    dispatcher_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The URL this socket was opened to.
     url: String,
+}
+
+impl Drop for MessageBoxWebSocket {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .dispatcher_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl MessageBoxWebSocket {
@@ -368,95 +448,116 @@ impl MessageBoxWebSocket {
         let pending_acks: PendingAcks = Arc::default();
         let joined_rooms: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
-        // Internal FIFO: the authsocket fallback (sync) forwards every verified
-        // event here; ONE dispatcher task consumes it so per-room ordering of
-        // deliveries and acks matches the server's emit order exactly.
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<DispatchItem>();
-        let fallback_tx = event_tx.clone();
+        // Bounded two-lane FIFO: room deliveries (`sendMessage-*`) have their own
+        // bounded queue so a burst of inbound messages cannot starve live-send acks
+        // or room-join control frames.
+        let (control_tx, mut control_rx) =
+            mpsc::channel::<ControlItem>(CONTROL_EVENT_QUEUE_CAPACITY);
+        let (room_tx, mut room_rx) =
+            mpsc::channel::<(String, serde_json::Value)>(ROOM_EVENT_QUEUE_CAPACITY);
+        let fallback_control_tx = control_tx.clone();
+        let fallback_room_tx = room_tx.clone();
+        let fallback_pending_acks = pending_acks.clone();
         ws.set_fallback(Arc::new(move |event_name, data| {
-            let _ = fallback_tx.send(DispatchItem::Event(event_name, data));
+            if event_name.starts_with("sendMessage-") {
+                if let Err(mpsc::error::TrySendError::Full((ev, _))) =
+                    fallback_room_tx.try_send((event_name, data))
+                {
+                    tracing::warn!(
+                        event = %ev,
+                        capacity = ROOM_EVENT_QUEUE_CAPACITY,
+                        "inbound WebSocket room queue full; dropping live delivery (HTTP polling will recover)"
+                    );
+                }
+            } else if let Err(mpsc::error::TrySendError::Full(ControlItem::Event(ev, data))) =
+                fallback_control_tx.try_send(ControlItem::Event(event_name, data))
+            {
+                tracing::warn!(
+                    event = %ev,
+                    capacity = CONTROL_EVENT_QUEUE_CAPACITY,
+                    "inbound WebSocket control queue full; routing ack/refusal synchronously"
+                );
+                lock_waiters(&fallback_pending_acks).route(&ev, &data);
+            }
         }))
         .await;
 
-        // Dispatcher task: MessageBox application routing.
-        {
+        // Dispatcher task: MessageBox application routing with prioritized control lane.
+        let dispatcher_handle = {
             let subscriptions = subscriptions.clone();
             let pending_acks = pending_acks.clone();
             let joined_rooms = joined_rooms.clone();
             let wallet = wallet.clone();
             let originator = originator.clone();
             tokio::spawn(async move {
-                while let Some(item) = event_rx.recv().await {
-                    let (event_name, data) = match item {
-                        DispatchItem::Event(name, data) => (name, data),
-                        DispatchItem::Drain(done) => {
-                            let _ = done.send(());
-                            continue;
-                        }
-                    };
-
-                    if let Some(room_id) = event_name.strip_prefix("sendMessage-") {
-                        let room_id = room_id.to_string();
-                        let Ok(server_msg) =
-                            serde_json::from_value::<ServerPeerMessage>(data.clone())
-                        else {
-                            continue;
-                        };
-                        let callbacks = {
-                            let guard = subscriptions.lock().await;
-                            guard.get(&event_name).cloned().unwrap_or_default()
-                        };
-                        if !callbacks.is_empty() {
-                            // Typed decrypt once, then fan out to every subscriber
-                            // registered on this room.
-                            let outcome = encryption::try_decrypt_message_typed(
-                                &wallet,
-                                &server_msg.body,
-                                &server_msg.sender,
-                                originator.as_deref(),
-                            )
-                            .await;
-                            let authenticated_decrypt = outcome.is_authenticated();
-                            let (recipient, message_box) = split_room_id(&room_id);
-                            let delivered = AuthenticatedPeerMessage {
-                                message_id: server_msg.message_id,
-                                sender: server_msg.sender,
-                                recipient,
-                                message_box,
-                                body: outcome.into_body(),
-                                authenticated_decrypt,
-                            };
-                            for cb in callbacks {
-                                cb(delivered.clone());
+                loop {
+                    tokio::select! {
+                        biased;
+                        ctrl = control_rx.recv() => {
+                            match ctrl {
+                                Some(ControlItem::Event(event_name, data)) => {
+                                    if event_name == "joinFailed" {
+                                        if let Some((room_id, reason)) = extract_room_event(&data) {
+                                            tracing::warn!(
+                                                %room_id,
+                                                reason = reason.as_deref().unwrap_or("unspecified"),
+                                                "relay refused room join"
+                                            );
+                                            joined_rooms.lock().await.remove(&room_id);
+                                            let event_key = format!("sendMessage-{room_id}");
+                                            subscriptions.lock().await.remove(&event_key);
+                                            if let Some(ref cb) = on_join_failed {
+                                                let _ = std::panic::catch_unwind(
+                                                    std::panic::AssertUnwindSafe(|| {
+                                                        cb(room_id, reason)
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    } else if event_name == "joinedRoom" {
+                                        if let Some((room_id, _)) = extract_room_event(&data) {
+                                            tracing::debug!(%room_id, "relay confirmed room join");
+                                            joined_rooms.lock().await.insert(room_id);
+                                        }
+                                    } else {
+                                        lock_waiters(&pending_acks).route(&event_name, &data);
+                                    }
+                                }
+                                Some(ControlItem::Drain(done)) => {
+                                    while let Ok((event_name, data)) = room_rx.try_recv() {
+                                        dispatch_room_message(
+                                            &event_name,
+                                            data,
+                                            &subscriptions,
+                                            &wallet,
+                                            originator.as_deref(),
+                                        )
+                                        .await;
+                                    }
+                                    let _ = done.send(());
+                                }
+                                None => break,
                             }
                         }
-                    } else if event_name == "joinFailed" {
-                        if let Some((room_id, reason)) = extract_room_event(&data) {
-                            tracing::warn!(
-                                %room_id,
-                                reason = reason.as_deref().unwrap_or("unspecified"),
-                                "relay refused room join"
-                            );
-                            joined_rooms.lock().await.remove(&room_id);
-                            let event_key = format!("sendMessage-{room_id}");
-                            subscriptions.lock().await.remove(&event_key);
-                            if let Some(ref cb) = on_join_failed {
-                                cb(room_id, reason);
+                        msg = room_rx.recv() => {
+                            match msg {
+                                Some((event_name, data)) => {
+                                    dispatch_room_message(
+                                        &event_name,
+                                        data,
+                                        &subscriptions,
+                                        &wallet,
+                                        originator.as_deref(),
+                                    )
+                                    .await;
+                                }
+                                None => break,
                             }
                         }
-                    } else if event_name == "joinedRoom" {
-                        if let Some((room_id, _)) = extract_room_event(&data) {
-                            tracing::debug!(%room_id, "relay confirmed room join");
-                            joined_rooms.lock().await.insert(room_id);
-                        }
-                    } else {
-                        lock_waiters(&pending_acks).route(&event_name, &data);
                     }
-                    // authenticationSuccess and other transport-level events are
-                    // handled inside the authsocket client.
                 }
-            });
-        }
+            })
+        };
 
         Ok(Self {
             ws,
@@ -464,7 +565,8 @@ impl MessageBoxWebSocket {
             pending_acks,
             joined_rooms,
             join_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ROOM_JOINS)),
-            event_tx,
+            control_tx,
+            dispatcher_handle: std::sync::Mutex::new(Some(dispatcher_handle)),
             url: url.to_string(),
         })
     }
@@ -588,8 +690,24 @@ impl MessageBoxWebSocket {
         // 3. Flush already-queued inbound frames to subscribers before tearing
         //    down local subscription/room maps.
         let (done_tx, done_rx) = oneshot::channel();
-        if self.event_tx.send(DispatchItem::Drain(done_tx)).is_ok() {
+        if matches!(
+            tokio::time::timeout(
+                CLOSE_DRAIN_TIMEOUT,
+                self.control_tx.send(ControlItem::Drain(done_tx)),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, done_rx).await;
+        }
+        // 4. Abort the dispatcher task so no background task leaks after close.
+        if let Some(handle) = self
+            .dispatcher_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
         }
         self.subscriptions.lock().await.clear();
         self.joined_rooms.lock().await.clear();
@@ -761,8 +879,8 @@ mod tests {
         );
         for pending in [a, b] {
             match pending.wait(Duration::from_secs(1)).await {
-                Err(MessageBoxError::RateLimited { retry_after, .. }) => {
-                    assert_eq!(retry_after, Duration::from_secs(4))
+                Err(MessageBoxError::RateLimited(r)) => {
+                    assert_eq!(r.retry_after, Duration::from_secs(4))
                 }
                 other => panic!("{other:?}"),
             }
@@ -793,5 +911,32 @@ mod tests {
             .await
             .expect("the older send keeps its answer");
         assert!(lock_waiters(&waiters).waiting.is_empty(), "nothing leaks");
+    }
+
+    /// P1-4: a panicking subscriber callback is isolated so subsequent
+    /// callbacks and the dispatcher continue unaffected.
+    #[test]
+    fn subscriber_callback_panic_is_isolated() {
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached_clone = reached.clone();
+
+        let panicker: SubscriptionCallback = Arc::new(|_| {
+            panic!("boom from user callback");
+        });
+        let survivor: SubscriptionCallback = Arc::new(move |_| {
+            reached_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let msg = AuthenticatedPeerMessage {
+            message_id: "m1".to_string(),
+            sender: "02aa".to_string(),
+            recipient: "02bb".to_string(),
+            message_box: "inbox".to_string(),
+            body: "hi".to_string(),
+            authenticated_decrypt: false,
+        };
+        invoke_subscription_callback(&panicker, msg.clone());
+        invoke_subscription_callback(&survivor, msg);
+        assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

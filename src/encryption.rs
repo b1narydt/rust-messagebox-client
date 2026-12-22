@@ -94,12 +94,21 @@ pub async fn decrypt_body<W: WalletInterface>(
         .map_err(|e| MessageBoxError::Encryption(format!("utf-8 decode: {e}")))
 }
 
+/// Maximum number of nested `{"message": ...}` envelope wrappers unwrapped by
+/// [`try_decrypt_message`] and [`try_decrypt_message_typed`].
+///
+/// Prevents adversarial deeply nested JSON payloads from exhausting heap/stack
+/// or CPU budget.
+pub const MAX_ENVELOPE_UNWRAP_DEPTH: usize = 8;
+
 /// Try to decrypt a message body, with graceful fallback for plaintext.
 ///
 /// Handles three cases (matching TS `listMessagesLite` lines 1442-1452):
-/// 1. JSON with a `"message"` wrapper key: unwrap first, then check inner content.
+/// 1. JSON with a `"message"` wrapper key: unwrap iteratively up to
+///    [`MAX_ENVELOPE_UNWRAP_DEPTH`] layers, then check inner content.
 /// 2. JSON with `"encryptedMessage"` key: decrypt.
-/// 3. Anything else (no encryptedMessage key, or not JSON): return original body unchanged.
+/// 3. Anything else (no encryptedMessage key, not JSON, or depth exceeded):
+///    return the body unchanged.
 ///
 /// Does NOT panic on parse failure — always returns a String.
 ///
@@ -111,35 +120,9 @@ pub async fn try_decrypt_message<W: WalletInterface>(
     sender_pubkey_hex: &str,
     originator: Option<&str>,
 ) -> String {
-    // Try to parse as JSON and inspect the content
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
-        // Case 1: payment envelope wrapper — unwrap and recurse into inner content
-        if let Some(inner) = v.get("message") {
-            let inner_str = if inner.is_string() {
-                inner.as_str().unwrap().to_string()
-            } else {
-                inner.to_string()
-            };
-            // Recursively handle the unwrapped inner body
-            return Box::pin(try_decrypt_message(
-                wallet,
-                &inner_str,
-                sender_pubkey_hex,
-                originator,
-            ))
-            .await;
-        }
-
-        // Case 2: encrypted body
-        if v.get("encryptedMessage").is_some() {
-            return decrypt_body(wallet, raw_body, sender_pubkey_hex, originator)
-                .await
-                .unwrap_or_else(|_| raw_body.to_string());
-        }
-    }
-
-    // Case 3: plaintext passthrough (ENC-04)
-    raw_body.to_string()
+    try_decrypt_message_typed(wallet, raw_body, sender_pubkey_hex, originator)
+        .await
+        .into_body()
 }
 
 /// Outcome of [`try_decrypt_message_typed`] — distinguishes a body that genuinely
@@ -169,6 +152,7 @@ pub enum DecryptOutcome {
 impl DecryptOutcome {
     /// The recovered/passthrough body string, regardless of authenticity. Equals
     /// exactly what [`try_decrypt_message`] returns for the same inputs.
+    #[must_use]
     pub fn into_body(self) -> String {
         match self {
             DecryptOutcome::Decrypted(s) | DecryptOutcome::Plaintext(s) => s,
@@ -176,6 +160,7 @@ impl DecryptOutcome {
     }
 
     /// `true` iff the body genuinely AEAD-decrypted (the `Decrypted` variant).
+    #[must_use]
     pub fn is_authenticated(&self) -> bool {
         matches!(self, DecryptOutcome::Decrypted(_))
     }
@@ -186,8 +171,9 @@ impl DecryptOutcome {
 ///
 /// Returns [`DecryptOutcome::Decrypted`] ONLY when the encrypted-envelope branch
 /// (`{"encryptedMessage":...}`) ran AND `decrypt_body` returned `Ok`. Returns
-/// [`DecryptOutcome::Plaintext`] for the Case-3 non-encrypted passthrough AND for
-/// the Case-2 decrypt-failure fail-open branch.
+/// [`DecryptOutcome::Plaintext`] for the Case-3 non-encrypted passthrough, for
+/// the Case-2 decrypt-failure fail-open branch, or if nested `"message"` wrappers
+/// exceed [`MAX_ENVELOPE_UNWRAP_DEPTH`].
 ///
 /// The returned body string is byte-for-byte identical to [`try_decrypt_message`]
 /// for the same inputs, so this is a strict superset — callers that only need the
@@ -198,35 +184,39 @@ pub async fn try_decrypt_message_typed<W: WalletInterface>(
     sender_pubkey_hex: &str,
     originator: Option<&str>,
 ) -> DecryptOutcome {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
-        // Case 1: payment envelope wrapper — unwrap and recurse. Authenticity of
-        // the OUTER wrapper is irrelevant; the inner recursion decides.
+    let mut current = std::borrow::Cow::Borrowed(raw_body);
+
+    for _ in 0..=MAX_ENVELOPE_UNWRAP_DEPTH {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(current.as_ref()) else {
+            return DecryptOutcome::Plaintext(current.into_owned());
+        };
+
+        // Case 1: payment envelope wrapper — unwrap iteratively up to
+        // MAX_ENVELOPE_UNWRAP_DEPTH layers.
         if let Some(inner) = v.get("message") {
-            let inner_str = if inner.is_string() {
-                inner.as_str().unwrap().to_string()
-            } else {
-                inner.to_string()
+            let next = match inner.as_str() {
+                Some(s) => s.to_string(),
+                None => inner.to_string(),
             };
-            return Box::pin(try_decrypt_message_typed(
-                wallet,
-                &inner_str,
-                sender_pubkey_hex,
-                originator,
-            ))
-            .await;
+            current = std::borrow::Cow::Owned(next);
+            continue;
         }
 
         // Case 2: encrypted body — Decrypted only on a genuine Ok, else fail-open Plaintext.
         if v.get("encryptedMessage").is_some() {
-            return match decrypt_body(wallet, raw_body, sender_pubkey_hex, originator).await {
+            return match decrypt_body(wallet, current.as_ref(), sender_pubkey_hex, originator).await
+            {
                 Ok(plaintext) => DecryptOutcome::Decrypted(plaintext),
-                Err(_) => DecryptOutcome::Plaintext(raw_body.to_string()),
+                Err(_) => DecryptOutcome::Plaintext(current.into_owned()),
             };
         }
+
+        // Case 3: JSON without wrapper or ciphertext — plaintext passthrough.
+        return DecryptOutcome::Plaintext(current.into_owned());
     }
 
-    // Case 3: plaintext passthrough — not authenticated.
-    DecryptOutcome::Plaintext(raw_body.to_string())
+    // Exceeded MAX_ENVELOPE_UNWRAP_DEPTH — fail closed as unauthenticated plaintext.
+    DecryptOutcome::Plaintext(current.into_owned())
 }
 
 /// Generate a deterministic HMAC-based message ID for idempotency.
@@ -269,8 +259,7 @@ pub async fn generate_message_id<W: WalletInterface>(
         .await
         .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
 
-    // Hex-encode matching TS: Array.from(hmac).map(b => b.toString(16).padStart(2,'0')).join('')
-    Ok(result.hmac.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex::encode(&result.hmac))
 }
 
 #[cfg(test)]
@@ -510,5 +499,29 @@ mod tests {
             .expect("second call");
 
         assert_eq!(id1, id2, "same inputs must produce same HMAC");
+    }
+
+    #[tokio::test]
+    async fn try_decrypt_depth_bomb_terminates_and_fails_closed() {
+        let sender = make_wallet();
+        let receiver = make_wallet();
+        let sender_pk = identity_hex(&sender).await;
+        let receiver_pk = identity_hex(&receiver).await;
+
+        let encrypted = encrypt_body(&sender, "hidden payload", &receiver_pk, None)
+            .await
+            .expect("encrypt");
+
+        // Wrap in more than MAX_ENVELOPE_UNWRAP_DEPTH layers.
+        let mut payload = encrypted;
+        for _ in 0..(MAX_ENVELOPE_UNWRAP_DEPTH + 10) {
+            payload = serde_json::json!({"message": payload}).to_string();
+        }
+
+        let outcome = try_decrypt_message_typed(&receiver, &payload, &sender_pk, None).await;
+        assert!(
+            !outcome.is_authenticated(),
+            "depth-exceeded nested envelope must not authenticate"
+        );
     }
 }

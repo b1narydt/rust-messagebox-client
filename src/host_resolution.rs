@@ -14,6 +14,8 @@
 //! That workaround is gone.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bsv::primitives::hash::sha256;
 use bsv::script::locking_script::LockingScript;
@@ -34,10 +36,181 @@ use bsv::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Pro
 
 use crate::client::MessageBoxClient;
 use crate::error::MessageBoxError;
+use crate::peer_pay::parse_beef_transaction;
 use crate::types::{
     AdvertisementToken, ListDevicesResponse, RegisterDeviceRequest, RegisterDeviceResponse,
     RegisteredDevice,
 };
+
+// ---------------------------------------------------------------------------
+// Bounded TTL host resolution cache with singleflight coalescing
+// ---------------------------------------------------------------------------
+
+const MAX_HOST_CACHE_ENTRIES: usize = 4_096;
+const HOST_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(60);
+const HOST_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct HostCacheEntry {
+    host: Option<String>,
+    expires_at: Instant,
+}
+
+type InFlightLookup = tokio::sync::watch::Receiver<Option<Option<String>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct HostResolutionCache {
+    entries: Arc<Mutex<HashMap<String, HostCacheEntry>>>,
+    inflight: Arc<Mutex<HashMap<String, InFlightLookup>>>,
+}
+
+impl HostResolutionCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<Option<String>> {
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(key) {
+            if entry.expires_at > now {
+                return Some(entry.host.clone());
+            }
+            map.remove(key);
+        }
+        None
+    }
+
+    pub(crate) fn insert(&self, key: String, host: Option<String>) {
+        let now = Instant::now();
+        let ttl = if host.is_some() {
+            HOST_CACHE_POSITIVE_TTL
+        } else {
+            HOST_CACHE_NEGATIVE_TTL
+        };
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_HOST_CACHE_ENTRIES && !map.contains_key(&key) {
+            map.retain(|_, v| v.expires_at > now);
+            if map.len() >= MAX_HOST_CACHE_ENTRIES {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+        map.insert(
+            key,
+            HostCacheEntry {
+                host,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    pub(crate) fn invalidate(&self, key: &str) {
+        let normalized = key.trim().to_ascii_lowercase();
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&normalized);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Look up `key` in the cache, coalescing concurrent misses via a
+    /// `watch` channel so only one overlay query runs per identity key at a time.
+    pub(crate) async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Option<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<String>>,
+    {
+        if let Some(cached) = self.get(key) {
+            return cached;
+        }
+
+        enum SingleflightRole {
+            Wait(tokio::sync::watch::Receiver<Option<Option<String>>>),
+            Lead(tokio::sync::watch::Sender<Option<Option<String>>>),
+        }
+
+        let role = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rx) = inflight.get(key) {
+                SingleflightRole::Wait(rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                inflight.insert(key.to_string(), rx);
+                SingleflightRole::Lead(tx)
+            }
+        };
+
+        match role {
+            SingleflightRole::Lead(tx) => {
+                struct InFlightCleanup<'a> {
+                    cache: &'a HostResolutionCache,
+                    key: String,
+                    tx: Option<tokio::sync::watch::Sender<Option<Option<String>>>>,
+                }
+                impl Drop for InFlightCleanup<'_> {
+                    fn drop(&mut self) {
+                        self.cache
+                            .inflight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.key);
+                        if let Some(tx) = self.tx.take() {
+                            let _ = tx.send(Some(None));
+                        }
+                    }
+                }
+                let mut cleanup = InFlightCleanup {
+                    cache: self,
+                    key: key.to_string(),
+                    tx: Some(tx),
+                };
+                let fetched = fetch().await;
+                self.insert(key.to_string(), fetched.clone());
+                if let Some(tx) = cleanup.tx.take() {
+                    let _ = tx.send(Some(fetched.clone()));
+                }
+                fetched
+            }
+            SingleflightRole::Wait(mut rx) => {
+                if let Some(result) = rx.borrow().clone() {
+                    return result;
+                }
+                if rx.changed().await.is_ok() {
+                    if let Some(result) = rx.borrow().clone() {
+                        return result;
+                    }
+                }
+                self.get(key).flatten()
+            }
+        }
+    }
+}
+
+/// Build the shared overlay `LookupResolver` configured with default SLAP
+/// trackers for `ls_messagebox`.
+pub(crate) fn build_lookup_resolver(
+    network: &bsv::services::overlay_tools::Network,
+) -> LookupResolver {
+    let mut host_overrides = HashMap::new();
+    host_overrides.insert("ls_messagebox".to_string(), network.default_slap_trackers());
+    LookupResolver::new(LookupResolverConfig {
+        network: network.clone(),
+        host_overrides,
+        ..Default::default()
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Standalone helpers
@@ -149,8 +322,7 @@ pub(crate) async fn decode_verified_advertisement_output(
     let requested_lower = requested_identity_key.trim().to_ascii_lowercase();
     let counterparty_pk = PublicKey::from_string(&requested_lower).ok()?;
 
-    let beef_hex = hex::encode(beef);
-    let tx = Transaction::from_beef(&beef_hex).ok()?;
+    let tx = parse_beef_transaction(beef).ok()?;
     let idx = output_index as usize;
     if idx >= tx.outputs.len() {
         return None;
@@ -254,31 +426,22 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         };
 
         let mut query_obj = serde_json::json!({ "identityKey": ik });
-        if let Some(h) = host {
-            let normalized = crate::host::normalize_overlay_message_box_host(h)?;
-            query_obj["host"] = serde_json::Value::String(normalized);
-        }
+        let normalized_host_filter = match host {
+            Some(h) => {
+                let normalized = crate::host::normalize_overlay_message_box_host(h)?;
+                query_obj["host"] = serde_json::Value::String(normalized.clone());
+                Some(normalized)
+            }
+            None => None,
+        };
 
         let question = LookupQuestion {
             service: "ls_messagebox".to_string(),
             query: query_obj,
         };
 
-        // The SLAP trackers serve as universal overlay lookup hosts. Services
-        // like ls_messagebox may not have dedicated SLAP registrations, so we
-        // add the default SLAP tracker URLs as host_overrides for ls_messagebox.
-        // This lets the resolver query them directly without SLAP→host discovery.
-        let mut host_overrides = std::collections::HashMap::new();
-        let tracker_urls = self.network.default_slap_trackers();
-        host_overrides.insert("ls_messagebox".to_string(), tracker_urls);
-
-        let resolver = LookupResolver::new(LookupResolverConfig {
-            network: self.network.clone(),
-            host_overrides,
-            ..Default::default()
-        });
-
-        let answer = resolver
+        let answer = self
+            .lookup_resolver
             .query(&question, None)
             .await
             .map_err(|e| MessageBoxError::Overlay(e.to_string()))?;
@@ -302,6 +465,12 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     decode_verified_advertisement_output(&ik, &output.beef, output.output_index)
                         .await
                 {
+                    if normalized_host_filter
+                        .as_deref()
+                        .is_some_and(|filter| token.host != filter)
+                    {
+                        continue;
+                    }
                     tokens.push(token);
                 }
             }
@@ -312,10 +481,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Resolve the MessageBox host for a given recipient identity key.
     ///
-    /// Queries the overlay for the recipient's advertisements and returns the
-    /// first matching host. Falls back to `self.host` when:
-    /// - No advertisements exist for the recipient, or
-    /// - The overlay is unreachable (query_advertisements always returns Ok)
+    /// Uses a bounded TTL cache (60 s positive / 15 s negative, max 4,096 entries)
+    /// with singleflight coalescing over the `ls_messagebox` overlay lookup.
+    /// Falls back to `self.host` when no advertisements exist or the overlay is
+    /// unreachable.
     ///
     /// A client pinned with
     /// [`with_expected_relay_key`](Self::with_expected_relay_key) returns its
@@ -327,19 +496,24 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         if self.expected_relay_key().is_some() {
             return Ok(self.host().to_string());
         }
-        let ads = self.query_advertisements(Some(recipient), None).await?;
-        if let Some(ad) = ads.into_iter().next() {
-            Ok(ad.host)
-        } else {
-            Ok(self.host().to_string())
-        }
+        let cache_key = recipient.trim().to_ascii_lowercase();
+        let resolved = self
+            .host_cache
+            .get_or_fetch(&cache_key, || async {
+                self.query_advertisements(Some(recipient), None)
+                    .await
+                    .ok()
+                    .and_then(|ads| ads.into_iter().next().map(|ad| ad.host))
+            })
+            .await;
+        Ok(resolved.unwrap_or_else(|| self.host().to_string()))
     }
 
     /// Broadcast a host advertisement to the `tm_messagebox` overlay topic.
     ///
     /// Builds a PushDrop transaction with:
-    /// - fields[0] = identity key bytes (hex-decoded from identity key string)
-    /// - fields[1] = host URL bytes (UTF-8)
+    /// - `fields[0]` = identity key bytes (hex-decoded from identity key string)
+    /// - `fields[1]` = host URL bytes (UTF-8)
     ///
     /// Returns the txid of the broadcast transaction, matching TS `anointHost`
     /// which returns `{ txid }`.
@@ -357,16 +531,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .map_err(|e| MessageBoxError::Overlay(format!("hex decode identity key: {e}")))?;
         let host_bytes = normalized_host.as_bytes().to_vec();
 
-        // bsv-sdk 0.3: PushDrop is wallet-driven, so it derives the locking key and
-        // appends the signature field itself — with the SAME (protocol, keyID,
-        // counterparty, forSelf) triple used for the pubkey derivation above.
-        //
-        // This replaces a workaround that the old PrivateKey-based API forced:
-        // sign the fields by hand, construct PushDrop with a DUMMY PrivateKey(1)
-        // just to get the script shape, then splice chunk[0] to swap the dummy
-        // pubkey for the wallet-derived one. That was script surgery standing in
-        // for an API that couldn't express "lock to a key the wallet derives".
-        // Same bytes, none of the surgery.
+        // bsv-sdk 0.3+: PushDrop is wallet-driven, so it derives the locking key and
+        // appends the signature field itself.
         let locking_script = PushDrop::new(self.wallet(), self.originator().map(String::from))
             .lock(
                 vec![id_key_bytes, host_bytes],
@@ -379,8 +545,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     counterparty_type: CounterpartyType::Anyone,
                     public_key: None,
                 },
-                true, // for_self — matches the get_public_key derivation above
-                true, // include_signature — TS/Go default; appends sig as field[2]
+                true, // for_self
+                true, // include_signature — appends sig as field[2]
                 LockPosition::Before,
             )
             .await
@@ -424,17 +590,13 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         let beef_bytes = create_result
             .tx
             .ok_or_else(|| MessageBoxError::Overlay("create_action returned no tx".into()))?;
-        let beef_hex = hex::encode(&beef_bytes);
-        let tx = Transaction::from_beef(&beef_hex)
+        let tx = parse_beef_transaction(&beef_bytes)
             .map_err(|e| MessageBoxError::Overlay(format!("parse BEEF: {e}")))?;
         let txid = tx
             .id()
             .map_err(|e| MessageBoxError::Overlay(format!("tx.id(): {e}")))?;
 
         // Broadcast the original BEEF bytes via TopicBroadcaster.
-        // We use broadcast_beef() to pass pre-built BEEF directly,
-        // avoiding the Transaction → to_beef() round-trip which loses
-        // source transactions.
         let broadcaster = TopicBroadcaster::new(
             vec!["tm_messagebox".to_string()],
             TopicBroadcasterConfig {
@@ -452,6 +614,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             MessageBoxError::Overlay(format!("broadcast failed: {}", e.description))
         })?;
 
+        self.host_cache.invalidate(&identity_key);
         Ok(txid)
     }
 
@@ -479,7 +642,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             MessageBoxError::Overlay(format!("serialize RegisterDeviceRequest: {e}"))
         })?;
 
-        let url = format!("{base}/registerDevice");
+        let url = crate::host::message_box_endpoint(base, "/registerDevice")?;
         let response = self.post_json(&url, body_bytes).await?;
 
         let resp: RegisterDeviceResponse = serde_json::from_slice(&response.body).map_err(|e| {
@@ -499,7 +662,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         override_host: Option<&str>,
     ) -> Result<Vec<RegisteredDevice>, MessageBoxError> {
         let base = self.assert_initialized(override_host).await?;
-        let url = format!("{base}/devices");
+        let url = crate::host::message_box_endpoint(base, "/devices")?;
         let response = self.get_json(&url).await?;
 
         let resp: ListDevicesResponse = serde_json::from_slice(&response.body).map_err(|e| {
@@ -514,7 +677,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// Two-step create+sign pattern:
     /// 1. `create_action` with `input_beef` + input pointing to the advertisement UTXO.
     ///    Returns a signable transaction with a `reference` for the sign step.
-    /// 2. Derive sighash preimage from the partial transaction.
+    /// 2. Derive sighash preimage from the partial transaction using the UTXO's
+    ///    actual satoshi value from `token.beef`.
     /// 3. `create_signature` over `sha256(preimage)` with the advertisement protocol
     ///    (the wallet applies the second hash) to produce a DER signature.
     /// 4. `sign_action` with the DER+sighash-type unlock script.
@@ -525,8 +689,15 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         &self,
         token: &AdvertisementToken,
     ) -> Result<String, MessageBoxError> {
+        // Read the actual source satoshis from the advertisement output in `token.beef`
+        // (falling back to 1 sat only if unavailable) so sighash matches any funding amount.
+        let source_satoshis = parse_beef_transaction(&token.beef)
+            .ok()
+            .and_then(|tx| tx.outputs.get(token.output_index as usize)?.satoshis)
+            .unwrap_or(1);
+
         // Step 1: create a signable (unsigned) transaction spending the advertisement UTXO.
-        // unlocking_script_length: 73 matches TS (1 push byte + 72 DER sig bytes)
+        // unlocking_script_length: 74 = 1 push byte + up to 72 DER sig bytes + 1 sighash byte.
         let create_result = self
             .wallet()
             .create_action(
@@ -537,7 +708,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                         outpoint: format!("{}.{}", token.txid, token.output_index),
                         input_description: "Revoking host advertisement token".to_string(),
                         unlocking_script: None,
-                        unlocking_script_length: Some(73),
+                        unlocking_script_length: Some(74),
                         sequence_number: None,
                     }]),
                     outputs: None,
@@ -561,7 +732,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         })?;
 
         // Step 3: Build the partial transaction so we can compute the sighash preimage
-        let partial_tx = Transaction::from_beef(&hex::encode(&signable.tx))
+        let partial_tx = parse_beef_transaction(&signable.tx)
             .map_err(|e| MessageBoxError::Overlay(format!("parse signable tx: {e}")))?;
 
         // Recover the locking script from the token for the preimage
@@ -580,7 +751,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             &partial_tx,
             0,
             sighash_type,
-            1,
+            source_satoshis,
             &lock_script,
         )
         .await?;
@@ -611,7 +782,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .ok_or_else(|| MessageBoxError::Overlay("sign_action returned no tx".into()))?;
 
         // Parse only for the txid — broadcast the original BEEF bytes.
-        let signed_tx = Transaction::from_beef(&hex::encode(&signed_bytes))
+        let signed_tx = parse_beef_transaction(&signed_bytes)
             .map_err(|e| MessageBoxError::Overlay(format!("parse signed tx: {e}")))?;
         let txid = signed_tx
             .id()
@@ -637,6 +808,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 MessageBoxError::Overlay(format!("broadcast failed: {}", e.description))
             })?;
 
+        self.host_cache.clear();
         Ok(txid)
     }
 }

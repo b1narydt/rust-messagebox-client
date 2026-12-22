@@ -2,10 +2,48 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+/// Details of a relay-refused request (`MessageBoxError::Relay`).
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error("relay refused ({status} {code}): {description}")]
+pub struct RelayError {
+    pub status: u16,
+    pub code: String,
+    pub description: String,
+}
+
+/// Details of a relay rate-limit error (`MessageBoxError::RateLimited`).
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error("rate limited by the relay; retry after {retry_after:?}")]
+pub struct RateLimitedError {
+    pub retry_after: Duration,
+    pub tier: Option<String>,
+}
+
+/// Details of a relay identity pin mismatch (`MessageBoxError::RelayIdentityMismatch`).
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error(
+    "relay identity mismatch: expected {expected}, server proved {}",
+    observed.as_deref().unwrap_or("no key")
+)]
+pub struct RelayIdentityMismatchError {
+    pub expected: String,
+    pub observed: Option<String>,
+}
+
+/// Details of a refused relay host (`MessageBoxError::RelayHostRefused`).
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error("relay host refused: the client is pinned to {pinned}, not {requested}")]
+pub struct RelayHostRefusedError {
+    pub pinned: String,
+    pub requested: String,
+}
+
 /// Unified error type for all MessageBox client operations.
 ///
-/// Uses String variants for wallet and auth errors to avoid tight coupling
+/// Uses `String` variants for wallet and auth errors to avoid tight coupling
 /// to SDK error internals — call sites use `.map_err(|e| MessageBoxError::Wallet(e.to_string()))`.
+/// Multi-field relay error variants are boxed to keep `Result<T, MessageBoxError>`
+/// compact (`<= 32` bytes for the error discriminant + payload).
 #[derive(Error, Debug)]
 pub enum MessageBoxError {
     #[error("wallet error: {0}")]
@@ -20,12 +58,8 @@ pub enum MessageBoxError {
     /// (`ERR_INVALID_ACKNOWLEDGMENT`, `ERR_DELIVERY_BLOCKED`, ...) or the
     /// `error` field of the identity gate's body (`not_certified`,
     /// `identity_status_unavailable`).
-    #[error("relay refused ({status} {code}): {description}")]
-    Relay {
-        status: u16,
-        code: String,
-        description: String,
-    },
+    #[error("{0}")]
+    Relay(Box<RelayError>),
     /// The relay's rate limit refused the request (an HTTP 429, or
     /// `messageFailed` on the WebSocket), and the wait was longer than the
     /// client's rate-limit wait
@@ -33,27 +67,22 @@ pub enum MessageBoxError {
     /// `retry_after` is how long until the relay takes the next send or list;
     /// `tier` is the budget the relay applied (`uncertified` or `certified`),
     /// when it said.
-    #[error("rate limited by the relay; retry after {retry_after:?}")]
-    RateLimited {
-        retry_after: Duration,
-        tier: Option<String>,
-    },
-    /// The client was pinned to one relay identity key
-    /// ([`MessageBoxClient::with_expected_relay_key`](crate::MessageBoxClient::with_expected_relay_key))
-    /// and a server proved a different key, or none, in the handshake. No
-    /// request was sent to that server, and no answer from it was used.
-    #[error("relay identity mismatch: expected {expected}, server proved {}", observed.as_deref().unwrap_or("no key"))]
-    RelayIdentityMismatch {
-        expected: String,
-        observed: Option<String>,
-    },
+    #[error("{0}")]
+    RateLimited(Box<RateLimitedError>),
+    /// The client was pinned to a relay identity key (via
+    /// [`MessageBoxClient::with_expected_relay_key`](crate::MessageBoxClient::with_expected_relay_key),
+    /// [`MessageBoxClient::with_server_identity_key_for_host`](crate::MessageBoxClient::with_server_identity_key_for_host),
+    /// or per-origin TOFU) and a server proved a different key, or none, in the handshake.
+    /// No request was sent to that server, and no answer from it was used.
+    #[error("{0}")]
+    RelayIdentityMismatch(Box<RelayIdentityMismatchError>),
     /// The client was pinned to one relay
     /// ([`MessageBoxClient::with_expected_relay_key`](crate::MessageBoxClient::with_expected_relay_key))
     /// and a call named another host. A pinned client talks only to its own
     /// host, so nothing was sent to `requested`. `pinned` is the client's
     /// host; `requested` is the host or URL that was refused.
-    #[error("relay host refused: the client is pinned to {pinned}, not {requested}")]
-    RelayHostRefused { pinned: String, requested: String },
+    #[error("{0}")]
+    RelayHostRefused(Box<RelayHostRefusedError>),
     #[error("encryption error: {0}")]
     Encryption(String),
     #[error("JSON parse error: {0}")]
@@ -68,4 +97,63 @@ pub enum MessageBoxError {
     Overlay(String),
     #[error("validation error: {0}")]
     Validation(String),
+}
+
+impl MessageBoxError {
+    /// Construct a boxed [`MessageBoxError::Relay`] error.
+    #[must_use]
+    pub fn relay(status: u16, code: impl Into<String>, description: impl Into<String>) -> Self {
+        Self::Relay(Box::new(RelayError {
+            status,
+            code: code.into(),
+            description: description.into(),
+        }))
+    }
+
+    /// Construct a boxed [`MessageBoxError::RateLimited`] error.
+    #[must_use]
+    pub fn rate_limited(retry_after: Duration, tier: Option<String>) -> Self {
+        Self::RateLimited(Box::new(RateLimitedError { retry_after, tier }))
+    }
+
+    /// Construct a boxed [`MessageBoxError::RelayIdentityMismatch`] error.
+    #[must_use]
+    pub fn relay_identity_mismatch(expected: impl Into<String>, observed: Option<String>) -> Self {
+        Self::RelayIdentityMismatch(Box::new(RelayIdentityMismatchError {
+            expected: expected.into(),
+            observed,
+        }))
+    }
+
+    /// Construct a boxed [`MessageBoxError::RelayHostRefused`] error.
+    #[must_use]
+    pub fn relay_host_refused(pinned: impl Into<String>, requested: impl Into<String>) -> Self {
+        Self::RelayHostRefused(Box::new(RelayHostRefusedError {
+            pinned: pinned.into(),
+            requested: requested.into(),
+        }))
+    }
+
+    /// Return the relay error code if this is [`MessageBoxError::Relay`].
+    #[must_use]
+    pub fn relay_code(&self) -> Option<&str> {
+        match self {
+            Self::Relay(err) => Some(err.code.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_size_stays_compact() {
+        assert!(
+            std::mem::size_of::<MessageBoxError>() <= 32,
+            "MessageBoxError grew to {} bytes (must be <= 32)",
+            std::mem::size_of::<MessageBoxError>()
+        );
+    }
 }

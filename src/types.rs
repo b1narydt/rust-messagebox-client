@@ -81,12 +81,22 @@ pub struct MessageBoxMultiQuote {
 /// Remittance output describing how a payment was routed to a recipient.
 ///
 /// Carries the derivation keys needed to prove the counterparty can redeem.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRemittanceInfo {
     pub derivation_prefix: String,
     pub derivation_suffix: String,
     pub sender_identity_key: String,
+}
+
+impl std::fmt::Debug for PaymentRemittanceInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentRemittanceInfo")
+            .field("derivation_prefix", &"[REDACTED]")
+            .field("derivation_suffix", &"[REDACTED]")
+            .field("sender_identity_key", &self.sender_identity_key)
+            .finish()
+    }
 }
 
 /// Basket insertion remittance — used when the output targets a basket.
@@ -116,7 +126,7 @@ pub struct PaymentOutput {
 ///
 /// Distinct from `PaymentToken` (PeerPay p2p) — this type represents an
 /// on-chain payment submitted alongside a multi-recipient send.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Payment {
     pub tx: Vec<u8>,
@@ -128,6 +138,18 @@ pub struct Payment {
     pub seek_permission: Option<bool>,
 }
 
+impl std::fmt::Debug for Payment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Payment")
+            .field("tx", &format_args!("<{} bytes>", self.tx.len()))
+            .field("outputs", &self.outputs)
+            .field("description", &self.description)
+            .field("labels", &self.labels)
+            .field("seek_permission", &self.seek_permission)
+            .finish()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Phase 5 — overlay advertisement and device registration types
 // ---------------------------------------------------------------------------
@@ -135,8 +157,8 @@ pub struct Payment {
 /// An advertisement token recovered from an overlay lookup.
 ///
 /// Represents a single UTXO that encodes a MessageBox host advertisement via
-/// PushDrop: fields[0] = identity key bytes, fields[1] = host URL bytes.
-#[derive(Clone, Debug)]
+/// PushDrop: `fields[0]` = identity key bytes, `fields[1]` = host URL bytes.
+#[derive(Clone)]
 pub struct AdvertisementToken {
     /// The host URL encoded in the advertisement.
     pub host: String,
@@ -150,11 +172,23 @@ pub struct AdvertisementToken {
     pub beef: Vec<u8>,
 }
 
+impl std::fmt::Debug for AdvertisementToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdvertisementToken")
+            .field("host", &self.host)
+            .field("txid", &self.txid)
+            .field("output_index", &self.output_index)
+            .field("locking_script", &self.locking_script)
+            .field("beef", &format_args!("<{} bytes>", self.beef.len()))
+            .finish()
+    }
+}
+
 /// Request body for registering an FCM device token.
 ///
 /// Serializes to camelCase JSON for POST to `{host}/registerDevice`.
 /// Optional fields are omitted when None per TS wire format.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterDeviceRequest {
     pub fcm_token: String,
@@ -164,12 +198,22 @@ pub struct RegisterDeviceRequest {
     pub platform: Option<String>,
 }
 
+impl std::fmt::Debug for RegisterDeviceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterDeviceRequest")
+            .field("fcm_token", &"[REDACTED]")
+            .field("device_id", &self.device_id)
+            .field("platform", &self.platform)
+            .finish()
+    }
+}
+
 /// A registered device record as returned by the server's `/devices` endpoint.
 ///
 /// All fields are `Option` because the server may omit any of them.
 /// Includes ALL known server fields to prevent deserialization failures
 /// against go-messagebox-server.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisteredDevice {
     pub id: Option<i64>,
@@ -180,6 +224,21 @@ pub struct RegisteredDevice {
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub last_used: Option<String>,
+}
+
+impl std::fmt::Debug for RegisteredDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredDevice")
+            .field("id", &self.id)
+            .field("device_id", &self.device_id)
+            .field("platform", &self.platform)
+            .field("fcm_token", &"[REDACTED]")
+            .field("active", &self.active)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("last_used", &self.last_used)
+            .finish()
+    }
 }
 
 /// Response from the `/registerDevice` endpoint.
@@ -243,6 +302,7 @@ impl MessageBoxPermission {
     ///
     /// Mirrors the TypeScript SDK's `getStatusFromFee()`:
     /// -1 → "blocked", 0 → "always_allow", >0 → "payment_required"
+    #[must_use]
     pub fn status(&self) -> &str {
         match self.recipient_fee {
             f if f < 0 => "blocked",
@@ -361,21 +421,64 @@ pub struct ListMessagesParams {
     pub message_id: Option<String>,
 }
 
+/// Default maximum number of `/listMessages` pages fetched when `max_pages` is omitted.
+///
+/// Prevents compromised or misbehaving relays from trapping the client in an
+/// infinite `hasMore: true` pagination loop.
+pub const DEFAULT_LIST_MAX_PAGES: usize = 100;
+
+/// Default total item limit for incoming payment and payment-request inbox scans.
+pub const INCOMING_PAYMENT_LIST_LIMIT: u64 = 1000;
+
+/// Default per-page size for incoming payment and payment-request inbox scans.
+pub const INCOMING_PAYMENT_PAGE_SIZE: u64 = 100;
+
+/// Default page ceiling for incoming payment and payment-request inbox scans.
+pub const INCOMING_PAYMENT_MAX_PAGES: usize = 10;
+
 /// Pagination and lookup options for `list_messages*_with_options`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListMessagesOptions {
     /// Starting message offset.
     pub offset: Option<u64>,
     /// Compatibility alias for `offset`; both values must match when supplied together.
     pub skip: Option<u64>,
-    /// Maximum total messages accumulated across pages (`None` retains fetch-all behavior).
+    /// Maximum total messages accumulated across pages (`None` accumulates up to `max_pages`).
     pub limit: Option<u64>,
     /// Per-request server page size (`None` lets the server choose its configured default).
     pub page_size: Option<u64>,
-    /// Optional page-count ceiling (`None` preserves fetch-all compatibility).
+    /// Page-count ceiling (defaults to [`DEFAULT_LIST_MAX_PAGES`] to prevent infinite relay loops).
     pub max_pages: Option<usize>,
     /// Optional exact message identifier for an indexed single-message lookup.
     pub message_id: Option<String>,
+}
+
+impl Default for ListMessagesOptions {
+    fn default() -> Self {
+        Self {
+            offset: None,
+            skip: None,
+            limit: None,
+            page_size: None,
+            max_pages: Some(DEFAULT_LIST_MAX_PAGES),
+            message_id: None,
+        }
+    }
+}
+
+impl ListMessagesOptions {
+    /// Bounded pagination defaults for PeerPay and payment-request inbox scans.
+    #[must_use]
+    pub fn for_incoming_payments() -> Self {
+        Self {
+            offset: None,
+            skip: None,
+            limit: Some(INCOMING_PAYMENT_LIST_LIMIT),
+            page_size: Some(INCOMING_PAYMENT_PAGE_SIZE),
+            max_pages: Some(INCOMING_PAYMENT_MAX_PAGES),
+            message_id: None,
+        }
+    }
 }
 
 /// Parameters for acknowledging (marking as read) a set of messages.
@@ -441,6 +544,7 @@ pub enum ListMessagePaymentOutcome {
 
 impl ListMessagePaymentOutcome {
     /// Whether the legacy body may safely expose only the decrypted inner message.
+    #[must_use]
     pub fn payment_is_safe(&self) -> bool {
         matches!(self, Self::NoPayment | Self::Internalized)
     }
@@ -657,7 +761,7 @@ pub const DEFAULT_PAYMENT_REQUEST_MAX_AMOUNT: u64 = 10_000_000;
 ///
 /// Discriminated union: if `cancelled` is `Some(true)`, this is a cancellation
 /// message and `amount`/`description`/`expires_at` will be absent.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRequestMessage {
     pub request_id: String,
@@ -671,6 +775,20 @@ pub struct PaymentRequestMessage {
     pub expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancelled: Option<bool>,
+}
+
+impl std::fmt::Debug for PaymentRequestMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentRequestMessage")
+            .field("request_id", &self.request_id)
+            .field("sender_identity_key", &self.sender_identity_key)
+            .field("request_proof", &"[REDACTED]")
+            .field("amount", &self.amount)
+            .field("description", &self.description)
+            .field("expires_at", &self.expires_at)
+            .field("cancelled", &self.cancelled)
+            .finish()
+    }
 }
 
 /// Response to a payment request, sent to the requester's
@@ -720,10 +838,19 @@ impl Default for PaymentRequestLimits {
 }
 
 /// Result returned from `request_payment`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PaymentRequestResult {
     pub request_id: String,
     pub request_proof: String,
+}
+
+impl std::fmt::Debug for PaymentRequestResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentRequestResult")
+            .field("request_id", &self.request_id)
+            .field("request_proof", &"[REDACTED]")
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -759,6 +886,7 @@ fn is_valid_paymail_label(label: &str) -> bool {
 }
 
 /// Validate a paymail address using the same grammar as `@bsv/message-box-client`.
+#[must_use]
 pub fn is_valid_paymail_address(value: &str) -> bool {
     if value.len() > MAX_PAYMENT_PAYMAIL_BYTES {
         return false;
@@ -785,6 +913,7 @@ pub fn is_valid_paymail_address(value: &str) -> bool {
 }
 
 /// Validate an optional PeerPay note, dropping invalid values to `None` (never erroring).
+#[must_use]
 pub fn sanitize_optional_note(value: &str) -> Option<String> {
     if value.trim().is_empty()
         || value.chars().count() > MAX_PAYMENT_NOTE_CHARACTERS
@@ -797,6 +926,7 @@ pub fn sanitize_optional_note(value: &str) -> Option<String> {
 }
 
 /// Validate an optional PeerPay paymail, dropping invalid values to `None` (never erroring).
+#[must_use]
 pub fn sanitize_optional_paymail(value: &str) -> Option<String> {
     if is_valid_paymail_address(value) {
         Some(value.to_string())
@@ -805,26 +935,132 @@ pub fn sanitize_optional_paymail(value: &str) -> Option<String> {
     }
 }
 
+struct OptionalSanitizedStringVisitor {
+    sanitizer: fn(&str) -> Option<String>,
+}
+
+impl<'de> serde::de::Visitor<'de> for OptionalSanitizedStringVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional string or ignored JSON value")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok((self.sanitizer)(v))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok((self.sanitizer)(&v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(None)
+    }
+}
+
 fn deserialize_optional_note<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .and_then(sanitize_optional_note))
+    deserializer.deserialize_any(OptionalSanitizedStringVisitor {
+        sanitizer: sanitize_optional_note,
+    })
 }
 
 fn deserialize_optional_paymail<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .and_then(sanitize_optional_paymail))
+    deserializer.deserialize_any(OptionalSanitizedStringVisitor {
+        sanitizer: sanitize_optional_paymail,
+    })
+}
+
+/// Parse a canonical non-negative decimal integer string with no leading zeros
+/// (except `"0"`), no signs, and no whitespace — zero heap allocation.
+fn parse_canonical_dense_index(key: &str) -> Option<usize> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    key.parse::<usize>().ok()
+}
+
+/// Streaming byte wrapper that strictly accepts JSON unsigned integers in `0..=255`.
+struct StrictJsonByte(u8);
+
+impl<'de> Deserialize<'de> for StrictJsonByte {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ByteVisitor;
+
+        impl serde::de::Visitor<'_> for ByteVisitor {
+            type Value = StrictJsonByte;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an integer byte in 0..=255")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                u8::try_from(v)
+                    .map(StrictJsonByte)
+                    .map_err(|_| E::custom("transaction byte value out of 0..=255 range"))
+            }
+        }
+
+        deserializer.deserialize_u64(ByteVisitor)
+    }
 }
 
 fn deserialize_peer_pay_transaction<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
@@ -834,28 +1070,48 @@ where
     use base64::Engine;
     use serde::de::Error as DeError;
 
-    let value = serde_json::Value::deserialize(deserializer)?;
-    match value {
-        serde_json::Value::Array(items) => {
-            if items.is_empty() || items.len() > MAX_PAYMENT_TRANSACTION_BYTES {
+    struct PeerPayTxVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PeerPayTxVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(
+                "a byte array, canonical Base64 string, or dense byte-index object (<= 64 MiB)",
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let hint = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_PAYMENT_TRANSACTION_BYTES)
+                .min(64 * 1024);
+            let mut out = Vec::with_capacity(hint);
+            while let Some(StrictJsonByte(b)) = seq.next_element()? {
+                if out.len() >= MAX_PAYMENT_TRANSACTION_BYTES {
+                    return Err(DeError::custom(
+                        "payment transaction byte array must be non-empty and within 64 MiB",
+                    ));
+                }
+                out.push(b);
+            }
+            if out.is_empty() {
                 return Err(DeError::custom(
                     "payment transaction byte array must be non-empty and within 64 MiB",
                 ));
             }
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let n = item
-                    .as_u64()
-                    .ok_or_else(|| DeError::custom("transaction array elements must be bytes"))?;
-                if n > 255 {
-                    return Err(DeError::custom("transaction byte value out of 0..=255 range"));
-                }
-                out.push(n as u8);
-            }
             Ok(out)
         }
-        serde_json::Value::String(encoded) => {
-            if encoded.is_empty() || encoded.len() % 4 != 0 {
+
+        fn visit_str<E>(self, encoded: &str) -> Result<Self::Value, E>
+        where
+            E: DeError,
+        {
+            if encoded.is_empty() || !encoded.len().is_multiple_of(4) {
                 return Err(DeError::custom(
                     "payment transaction Base64 string must be non-empty canonical padded Base64",
                 ));
@@ -868,7 +1124,7 @@ where
                 ));
             }
             let decoded = base64::engine::general_purpose::STANDARD
-                .decode(&encoded)
+                .decode(encoded)
                 .map_err(|e| DeError::custom(format!("invalid Base64 payment transaction: {e}")))?;
             if decoded.is_empty() || decoded.len() > MAX_PAYMENT_TRANSACTION_BYTES {
                 return Err(DeError::custom(
@@ -877,53 +1133,89 @@ where
             }
             Ok(decoded)
         }
-        serde_json::Value::Object(map) => {
-            if map.is_empty() || map.len() > MAX_PAYMENT_TRANSACTION_BYTES {
-                return Err(DeError::custom(
-                    "payment transaction object must be non-empty and within 64 MiB",
-                ));
-            }
-            let len = map.len();
-            let mut out = vec![0u8; len];
-            let mut seen = vec![false; len];
-            for (key, val) in map {
-                // Reject non-canonical integer keys (leading zeros like "01", signs, whitespace).
-                let idx: usize = key
-                    .parse()
-                    .map_err(|_| DeError::custom("transaction object key must be a dense index"))?;
-                if idx >= len || idx.to_string() != key || seen[idx] {
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let hint = map
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_PAYMENT_TRANSACTION_BYTES)
+                .min(64 * 1024);
+            let mut entries: Vec<(usize, u8)> = Vec::with_capacity(hint);
+            let mut max_idx: usize = 0;
+
+            while let Some((key, StrictJsonByte(byte))) =
+                map.next_entry::<std::borrow::Cow<'de, str>, StrictJsonByte>()?
+            {
+                if entries.len() >= MAX_PAYMENT_TRANSACTION_BYTES {
+                    return Err(DeError::custom(
+                        "payment transaction object must be non-empty and within 64 MiB",
+                    ));
+                }
+                let idx = parse_canonical_dense_index(key.as_ref()).ok_or_else(|| {
+                    DeError::custom(
+                        "transaction object keys must form dense canonical 0..N indices",
+                    )
+                })?;
+                if idx >= MAX_PAYMENT_TRANSACTION_BYTES {
                     return Err(DeError::custom(
                         "transaction object keys must form dense canonical 0..N indices",
                     ));
                 }
-                let byte = val
-                    .as_u64()
-                    .ok_or_else(|| DeError::custom("transaction object values must be bytes"))?;
-                if byte > 255 {
-                    return Err(DeError::custom("transaction byte value out of 0..=255 range"));
+                if idx > max_idx {
+                    max_idx = idx;
                 }
-                out[idx] = byte as u8;
+                entries.push((idx, byte));
+            }
+
+            let len = entries.len();
+            if len == 0 || max_idx.checked_add(1) != Some(len) {
+                return Err(DeError::custom(
+                    "transaction object keys must form dense canonical 0..N indices",
+                ));
+            }
+
+            let mut out = vec![0u8; len];
+            let mut seen = vec![false; len];
+            for (idx, byte) in entries {
+                if seen[idx] {
+                    return Err(DeError::custom(
+                        "transaction object keys must form dense canonical 0..N indices",
+                    ));
+                }
+                out[idx] = byte;
                 seen[idx] = true;
             }
             Ok(out)
         }
-        _ => Err(DeError::custom(
-            "payment transaction must be a byte array, canonical Base64 string, or dense byte-index object",
-        )),
     }
+
+    deserializer.deserialize_any(PeerPayTxVisitor)
 }
 
 /// Custom instructions embedded in a PeerPay transaction output.
 ///
 /// Serializes to camelCase JSON for the TS wire format.
 /// `payee` is omitted when None (TS omits it when there's no explicit payee override).
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentCustomInstructions {
     pub derivation_prefix: String,
     pub derivation_suffix: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payee: Option<String>,
+}
+
+impl std::fmt::Debug for PaymentCustomInstructions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentCustomInstructions")
+            .field("derivation_prefix", &"[REDACTED]")
+            .field("derivation_suffix", &"[REDACTED]")
+            .field("payee", &self.payee)
+            .finish()
+    }
 }
 
 /// A PeerPay payment token sent to a recipient's payment_inbox.
@@ -934,7 +1226,7 @@ pub struct PaymentCustomInstructions {
 /// - `outputIndex` is omitted at creation time (`None`); defaulted to 0 at accept time
 /// - `note` and `paymail` are optional sender metadata; malformed values on
 ///   deserialization are silently dropped to `None` so payments are never lost
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentToken {
     pub custom_instructions: PaymentCustomInstructions,
@@ -959,6 +1251,22 @@ pub struct PaymentToken {
         skip_serializing_if = "Option::is_none"
     )]
     pub paymail: Option<String>,
+}
+
+impl std::fmt::Debug for PaymentToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentToken")
+            .field("custom_instructions", &self.custom_instructions)
+            .field(
+                "transaction",
+                &format_args!("<{} bytes>", self.transaction.len()),
+            )
+            .field("amount", &self.amount)
+            .field("output_index", &self.output_index)
+            .field("note", &self.note.as_ref().map(|_| "[REDACTED]"))
+            .field("paymail", &self.paymail.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// A parsed incoming payment from the payment_inbox.
@@ -1389,5 +1697,109 @@ mod tests {
         assert_eq!(msg.message_id, "abc123");
         assert_eq!(msg.body, "hello");
         assert_eq!(msg.acknowledged, Some(false));
+    }
+
+    #[test]
+    fn sensitive_debug_impls_redact_secrets() {
+        let req_res = PaymentRequestResult {
+            request_id: "req-1".to_string(),
+            request_proof: "deadbeef_secret_proof".to_string(),
+        };
+        let dbg = format!("{req_res:?}");
+        assert!(!dbg.contains("deadbeef_secret_proof"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let req_msg = PaymentRequestMessage {
+            request_id: "req-1".to_string(),
+            sender_identity_key: "02abc".to_string(),
+            request_proof: "secret_hmac_proof".to_string(),
+            amount: Some(1000),
+            description: Some("coffee".to_string()),
+            expires_at: Some(999),
+            cancelled: None,
+        };
+        assert!(!format!("{req_msg:?}").contains("secret_hmac_proof"));
+
+        let dev_req = RegisterDeviceRequest {
+            fcm_token: "super_secret_fcm_token".to_string(),
+            device_id: Some("d1".to_string()),
+            platform: Some("ios".to_string()),
+        };
+        assert!(!format!("{dev_req:?}").contains("super_secret_fcm_token"));
+
+        let reg_dev = RegisteredDevice {
+            id: Some(1),
+            device_id: Some("d1".to_string()),
+            platform: Some("ios".to_string()),
+            fcm_token: "super_secret_fcm_token_2".to_string(),
+            active: Some(true),
+            created_at: None,
+            updated_at: None,
+            last_used: None,
+        };
+        assert!(!format!("{reg_dev:?}").contains("super_secret_fcm_token_2"));
+
+        let ci = PaymentCustomInstructions {
+            derivation_prefix: "secret_prefix_val".to_string(),
+            derivation_suffix: "secret_suffix_val".to_string(),
+            payee: Some("03payee".to_string()),
+        };
+        let ci_dbg = format!("{ci:?}");
+        assert!(!ci_dbg.contains("secret_prefix_val"));
+        assert!(!ci_dbg.contains("secret_suffix_val"));
+
+        let rem = PaymentRemittanceInfo {
+            derivation_prefix: "rem_secret_prefix".to_string(),
+            derivation_suffix: "rem_secret_suffix".to_string(),
+            sender_identity_key: "03sender".to_string(),
+        };
+        let rem_dbg = format!("{rem:?}");
+        assert!(!rem_dbg.contains("rem_secret_prefix"));
+        assert!(!rem_dbg.contains("rem_secret_suffix"));
+
+        let tok = PaymentToken {
+            custom_instructions: ci,
+            transaction: vec![0xaa, 0xbb, 0xcc],
+            amount: 500,
+            output_index: Some(0),
+            note: Some("private note".to_string()),
+            paymail: Some("alice@example.com".to_string()),
+        };
+        let tok_dbg = format!("{tok:?}");
+        assert!(!tok_dbg.contains("private note"));
+        assert!(!tok_dbg.contains("alice@example.com"));
+        assert!(tok_dbg.contains("<3 bytes>"));
+    }
+
+    #[test]
+    fn streaming_peer_pay_transaction_rejects_malformed_and_sparse_objects() {
+        // Valid out-of-order dense object
+        let valid_unordered = r#"{
+            "customInstructions": { "derivationPrefix": "cG8=", "derivationSuffix": "c3U=" },
+            "transaction": { "2": 30, "0": 10, "1": 20 },
+            "amount": 500
+        }"#;
+        let tok: PaymentToken = serde_json::from_str(valid_unordered).unwrap();
+        assert_eq!(tok.transaction, vec![10, 20, 30]);
+
+        for bad in [
+            // Leading zero key
+            r#"{"customInstructions":{"derivationPrefix":"cG8=","derivationSuffix":"c3U="},"transaction":{"0":1,"01":2},"amount":100}"#,
+            // Huge sparse index (must not OOM)
+            r#"{"customInstructions":{"derivationPrefix":"cG8=","derivationSuffix":"c3U="},"transaction":{"67108863":1},"amount":100}"#,
+            // Duplicate key
+            r#"{"customInstructions":{"derivationPrefix":"cG8=","derivationSuffix":"c3U="},"transaction":{"0":1,"0":2},"amount":100}"#,
+            // Out of u8 range in array
+            r#"{"customInstructions":{"derivationPrefix":"cG8=","derivationSuffix":"c3U="},"transaction":[1,256],"amount":100}"#,
+            // Negative value in array
+            r#"{"customInstructions":{"derivationPrefix":"cG8=","derivationSuffix":"c3U="},"transaction":[1,-1],"amount":100}"#,
+            // Float in array
+            r#"{"customInstructions":{"derivationPrefix":"cG8=","derivationSuffix":"c3U="},"transaction":[1.5],"amount":100}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PaymentToken>(bad).is_err(),
+                "expected malformed PeerPay transaction to be rejected: {bad}"
+            );
+        }
     }
 }

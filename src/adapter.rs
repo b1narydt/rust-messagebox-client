@@ -23,6 +23,7 @@ pub struct RemittanceAdapter<W: WalletInterface + Clone + 'static> {
 
 impl<W: WalletInterface + Clone + 'static> RemittanceAdapter<W> {
     /// Construct a new `RemittanceAdapter` wrapping `client`.
+    #[must_use]
     pub fn new(client: Arc<MessageBoxClient<W>>) -> Self {
         Self { inner: client }
     }

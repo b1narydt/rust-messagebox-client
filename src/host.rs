@@ -70,10 +70,20 @@ fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
-    }
     let segs = ip.segments();
+    // Unconditionally block ALL IPv4-mapped (::ffff:0:0/96) and deprecated
+    // IPv4-compatible (::/96) addresses to prevent dual-stack SSRF bypasses.
+    let is_ipv4_mapped = ip.to_ipv4_mapped().is_some();
+    let is_ipv4_compatible = segs[0..6] == [0, 0, 0, 0, 0, 0];
+    // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48)
+    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    // 6to4 (2002::/16) and Teredo (2001:0000::/32)
+    let is_6to4 = segs[0] == 0x2002;
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    // Discard-only (0100::/64) and benchmarking (2001:0002::/48)
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let is_benchmark = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
     let is_unique_local = (segs[0] & 0xfe00) == 0xfc00; // fc00::/7
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80; // fe80::/10
     let is_site_local = (segs[0] & 0xffc0) == 0xfec0; // fec0::/10 (deprecated)
@@ -81,6 +91,14 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        || is_ipv4_mapped
+        || is_ipv4_compatible
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_6to4
+        || is_teredo
+        || is_discard
+        || is_benchmark
         || is_unique_local
         || is_link_local
         || is_site_local
@@ -317,6 +335,17 @@ mod tests {
             "https://[fc00::1]",
             "https://[fe80::1]",
             "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:1.1.1.1]",
+            "https://[::127.0.0.1]",
+            "https://[::1.1.1.1]",
+            "https://[64:ff9b::169.254.169.254]",
+            "https://[64:ff9b:1::1]",
+            "https://[2002:7f00:0001::1]",
+            "https://[2001:0000::1]",
+            "https://[0100::1]",
+            "https://[2001:2::1]",
+            "https://localhost.",
+            "https://foo.localhost.",
             "https://metadata.internal",
             "https://printer.local",
             "https://intranet",

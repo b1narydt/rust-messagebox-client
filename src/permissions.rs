@@ -1,9 +1,32 @@
 use bsv::wallet::interfaces::WalletInterface;
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 
 use crate::client::{check_status_error, MessageBoxClient};
 use crate::error::MessageBoxError;
+use crate::peer_pay::MAX_BSV_SATOSHIS;
+use crate::transport::is_valid_compressed_pubkey_hex;
 use crate::types::{MessageBoxPermission, MessageBoxQuote, SetPermissionParams};
+
+const MAX_CONCURRENT_QUOTES: usize = 8;
+
+/// Validate a quoted or configured MessageBox fee in satoshis.
+///
+/// Rejects values below `-1` (when `allow_blocked` is true) or `0` (otherwise),
+/// and rejects any fee exceeding the 21M BSV supply cap (`MAX_BSV_SATOSHIS`).
+pub(crate) fn validate_message_fee(
+    fee: i64,
+    allow_blocked: bool,
+    label: &str,
+) -> Result<(), MessageBoxError> {
+    let min = if allow_blocked { -1 } else { 0 };
+    if fee < min || fee > MAX_BSV_SATOSHIS as i64 {
+        return Err(MessageBoxError::Validation(format!(
+            "{label} must be between {min} and {MAX_BSV_SATOSHIS}, got {fee}"
+        )));
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Internal response wrapper types (not exposed publicly)
@@ -66,12 +89,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         override_host: Option<&str>,
     ) -> Result<(), MessageBoxError> {
         let base = self.assert_initialized(override_host).await?;
-        if params.recipient_fee < -1 {
-            return Err(MessageBoxError::Validation(format!(
-                "recipient_fee must be -1 (block) or >= 0, got {}",
-                params.recipient_fee
-            )));
-        }
+        validate_message_fee(params.recipient_fee, true, "recipient_fee")?;
         let body_bytes = serde_json::to_vec(&params)?;
         let url = crate::host::message_box_endpoint(base, "/permissions/set")?;
         let response = self.post_json(&url, body_bytes).await?;
@@ -188,10 +206,17 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("x-bsv-auth-identity-key"))
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.trim().to_string())
             .ok_or_else(|| MessageBoxError::MissingHeader("x-bsv-auth-identity-key".into()))?;
+        if !is_valid_compressed_pubkey_hex(&delivery_agent_identity_key) {
+            return Err(MessageBoxError::Validation(
+                "invalid x-bsv-auth-identity-key header in quote response".into(),
+            ));
+        }
 
         let parsed: QuoteResponse = serde_json::from_slice(&response.body)?;
+        validate_message_fee(parsed.quote.delivery_fee, false, "deliveryFee")?;
+        validate_message_fee(parsed.quote.recipient_fee, true, "recipientFee")?;
 
         Ok(MessageBoxQuote {
             delivery_fee: parsed.quote.delivery_fee,
@@ -299,9 +324,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
     /// Get delivery quotes for multiple recipients in one logical call.
     ///
-    /// Groups recipients by resolved host, requests quotes from each host,
-    /// then aggregates into a `MessageBoxMultiQuote` with per-recipient breakdown
-    /// and delivery agent identity keys per host.
+    /// Resolves recipient hosts and requests quotes with bounded concurrency
+    /// (up to 8 in flight, preserving recipient order), validates all returned
+    /// fees and delivery-agent keys, and aggregates into a `MessageBoxMultiQuote`.
     pub async fn get_message_box_quote_multi(
         &self,
         recipients: &[&str],
@@ -317,101 +342,171 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .map(|h| self.relay_host(Some(h)))
             .transpose()?;
 
-        let mut quotes_by_recipient: Vec<RecipientQuote> = Vec::new();
+        struct SingleQuoteOutcome {
+            host: String,
+            agent_key: Option<String>,
+            quote: RecipientQuote,
+            blocked: bool,
+        }
+
+        let outcomes: Vec<Result<SingleQuoteOutcome, MessageBoxError>> =
+            stream::iter(recipients.iter().copied())
+                .map(|recipient| async move {
+                    let host = if let Some(h) = override_host {
+                        h.to_string()
+                    } else {
+                        self.resolve_host_for_recipient(recipient)
+                            .await
+                            .unwrap_or_else(|_| self.host().to_string())
+                    };
+
+                    let url = build_query_url(
+                        &host,
+                        "/permissions/quote",
+                        &[("recipient", recipient), ("messageBox", message_box)],
+                    )?;
+
+                    let response = match self.get_json(&url).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return Ok(SingleQuoteOutcome {
+                                host,
+                                agent_key: None,
+                                quote: RecipientQuote {
+                                    recipient: recipient.to_string(),
+                                    message_box: message_box.to_string(),
+                                    delivery_fee: 0,
+                                    recipient_fee: 0,
+                                    status: format!("error: {e}"),
+                                },
+                                blocked: true,
+                            });
+                        }
+                    };
+
+                    if let Err(e) = check_status_error(&response.body) {
+                        return Ok(SingleQuoteOutcome {
+                            host,
+                            agent_key: None,
+                            quote: RecipientQuote {
+                                recipient: recipient.to_string(),
+                                message_box: message_box.to_string(),
+                                delivery_fee: 0,
+                                recipient_fee: 0,
+                                status: format!("error: {e}"),
+                            },
+                            blocked: true,
+                        });
+                    }
+
+                    let agent_key = response
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-bsv-auth-identity-key"))
+                        .map(|(_, v)| v.trim().to_string())
+                        .filter(|k| is_valid_compressed_pubkey_hex(k));
+
+                    let parsed = match serde_json::from_slice::<QuoteResponse>(&response.body) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok(SingleQuoteOutcome {
+                                host,
+                                agent_key,
+                                quote: RecipientQuote {
+                                    recipient: recipient.to_string(),
+                                    message_box: message_box.to_string(),
+                                    delivery_fee: 0,
+                                    recipient_fee: 0,
+                                    status: "parse_error".to_string(),
+                                },
+                                blocked: true,
+                            });
+                        }
+                    };
+
+                    let delivery_fee = parsed.quote.delivery_fee;
+                    let recipient_fee = parsed.quote.recipient_fee;
+                    if validate_message_fee(delivery_fee, false, "deliveryFee").is_err()
+                        || validate_message_fee(recipient_fee, true, "recipientFee").is_err()
+                    {
+                        return Ok(SingleQuoteOutcome {
+                            host,
+                            agent_key,
+                            quote: RecipientQuote {
+                                recipient: recipient.to_string(),
+                                message_box: message_box.to_string(),
+                                delivery_fee: 0,
+                                recipient_fee: 0,
+                                status: "invalid_fee".to_string(),
+                            },
+                            blocked: true,
+                        });
+                    }
+
+                    let blocked = recipient_fee < 0;
+                    let status = if blocked {
+                        "blocked".to_string()
+                    } else if recipient_fee == 0 && delivery_fee == 0 {
+                        "always_allow".to_string()
+                    } else {
+                        "payment_required".to_string()
+                    };
+
+                    Ok(SingleQuoteOutcome {
+                        host,
+                        agent_key,
+                        quote: RecipientQuote {
+                            recipient: recipient.to_string(),
+                            message_box: message_box.to_string(),
+                            delivery_fee,
+                            recipient_fee,
+                            status,
+                        },
+                        blocked,
+                    })
+                })
+                .buffered(MAX_CONCURRENT_QUOTES)
+                .collect()
+                .await;
+
+        let mut quotes_by_recipient: Vec<RecipientQuote> = Vec::with_capacity(recipients.len());
         let mut blocked_recipients: Vec<String> = Vec::new();
         let mut delivery_agent_identity_key_by_host: HashMap<String, String> = HashMap::new();
         let mut total_delivery_fee: i64 = 0;
         let mut total_recipient_fee: i64 = 0;
 
-        for recipient in recipients {
-            // Resolve host per recipient (or use override).
-            let host = if let Some(h) = override_host {
-                h.to_string()
-            } else {
-                self.resolve_host_for_recipient(recipient)
-                    .await
-                    .unwrap_or_else(|_| self.host().to_string())
-            };
-
-            // Build the quote URL with percent-encoded query parameters.
-            let url = build_query_url(
-                &host,
-                "/permissions/quote",
-                &[("recipient", recipient), ("messageBox", message_box)],
-            )?;
-
-            let response = match self.get_json(&url).await {
-                Ok(r) => r,
-                Err(e) => {
-                    // If the quote fails, mark as failed (treat as blocked for safety).
-                    blocked_recipients.push(recipient.to_string());
-                    quotes_by_recipient.push(RecipientQuote {
-                        recipient: recipient.to_string(),
-                        message_box: message_box.to_string(),
-                        delivery_fee: 0,
-                        recipient_fee: 0,
-                        status: format!("error: {e}"),
-                    });
-                    continue;
-                }
-            };
-
-            // Extract delivery agent key from header — record per host.
-            if let Some((_, key)) = response
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("x-bsv-auth-identity-key"))
-            {
-                delivery_agent_identity_key_by_host.insert(host.clone(), key.clone());
+        for outcome in outcomes {
+            let outcome = outcome?;
+            if let Some(key) = outcome.agent_key {
+                delivery_agent_identity_key_by_host.insert(outcome.host, key);
             }
-
-            let parsed = match serde_json::from_slice::<QuoteResponse>(&response.body) {
-                Ok(p) => p,
-                Err(_) => {
-                    blocked_recipients.push(recipient.to_string());
-                    quotes_by_recipient.push(RecipientQuote {
-                        recipient: recipient.to_string(),
-                        message_box: message_box.to_string(),
-                        delivery_fee: 0,
-                        recipient_fee: 0,
-                        status: "parse_error".to_string(),
-                    });
-                    continue;
-                }
-            };
-
-            let delivery_fee = parsed.quote.delivery_fee;
-            let recipient_fee = parsed.quote.recipient_fee;
-            let status = if recipient_fee < 0 {
-                "blocked".to_string()
-            } else if recipient_fee == 0 && delivery_fee == 0 {
-                "always_allow".to_string()
+            if outcome.blocked {
+                blocked_recipients.push(outcome.quote.recipient.clone());
             } else {
-                "payment_required".to_string()
-            };
-
-            if recipient_fee < 0 {
-                blocked_recipients.push(recipient.to_string());
-            } else {
-                total_delivery_fee += delivery_fee;
-                total_recipient_fee += recipient_fee;
+                total_delivery_fee = total_delivery_fee
+                    .checked_add(outcome.quote.delivery_fee)
+                    .ok_or_else(|| {
+                        MessageBoxError::Validation("Multi-quote delivery fee overflow".into())
+                    })?;
+                total_recipient_fee = total_recipient_fee
+                    .checked_add(outcome.quote.recipient_fee)
+                    .ok_or_else(|| {
+                        MessageBoxError::Validation("Multi-quote recipient fee overflow".into())
+                    })?;
             }
-
-            quotes_by_recipient.push(RecipientQuote {
-                recipient: recipient.to_string(),
-                message_box: message_box.to_string(),
-                delivery_fee,
-                recipient_fee,
-                status,
-            });
+            quotes_by_recipient.push(outcome.quote);
         }
+
+        let total_for_payable_recipients = total_delivery_fee
+            .checked_add(total_recipient_fee)
+            .ok_or_else(|| MessageBoxError::Validation("Multi-quote total fee overflow".into()))?;
 
         Ok(MessageBoxMultiQuote {
             quotes_by_recipient,
             totals: Some(crate::types::SendListTotals {
                 delivery_fees: total_delivery_fee,
                 recipient_fees: total_recipient_fee,
-                total_for_payable_recipients: total_delivery_fee + total_recipient_fee,
+                total_for_payable_recipients,
             }),
             blocked_recipients,
             delivery_agent_identity_key_by_host,
@@ -463,6 +558,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 Err(MessageBoxError::Validation(msg))
                     if msg.to_ascii_lowercase().contains("blocked") =>
                 {
+                    blocked.push(recipient.to_string());
+                }
+                Err(MessageBoxError::Relay(err)) if err.code == "ERR_DELIVERY_BLOCKED" => {
                     blocked.push(recipient.to_string());
                 }
                 Err(e) => failed.push(FailedRecipient {

@@ -63,7 +63,18 @@ struct HostCacheState {
     inserts_since_sweep: usize,
 }
 
-type InFlightLookup = tokio::sync::watch::Receiver<Option<Option<String>>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InFlightOutcome {
+    Pending,
+    Resolved(Option<String>),
+    Cancelled,
+}
+
+type InFlightLookup = tokio::sync::watch::Receiver<InFlightOutcome>;
+
+fn normalize_cache_key(key: &str) -> String {
+    key.trim().to_ascii_lowercase()
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct HostResolutionCache {
@@ -77,19 +88,21 @@ impl HostResolutionCache {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<Option<String>> {
+        let normalized = normalize_cache_key(key);
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = state.entries.get(key) {
+        if let Some(entry) = state.entries.get(&normalized) {
             if entry.expires_at > now {
                 return Some(entry.host.clone());
             }
-            state.entries.remove(key);
+            state.entries.remove(&normalized);
             crate::client::shrink_map_if_oversized(&mut state.entries);
         }
         None
     }
 
     pub(crate) fn insert(&self, key: String, host: Option<String>) {
+        let normalized = normalize_cache_key(&key);
         let now = Instant::now();
         let ttl = if host.is_some() {
             HOST_CACHE_POSITIVE_TTL
@@ -99,13 +112,15 @@ impl HostResolutionCache {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.inserts_since_sweep = state.inserts_since_sweep.saturating_add(1);
         if state.inserts_since_sweep >= HOST_CACHE_SWEEP_INTERVAL
-            || (state.entries.len() >= MAX_HOST_CACHE_ENTRIES && !state.entries.contains_key(&key))
+            || (state.entries.len() >= MAX_HOST_CACHE_ENTRIES
+                && !state.entries.contains_key(&normalized))
         {
             state.inserts_since_sweep = 0;
             state.entries.retain(|_, v| v.expires_at > now);
             crate::client::shrink_map_if_oversized(&mut state.entries);
         }
-        if state.entries.len() >= MAX_HOST_CACHE_ENTRIES && !state.entries.contains_key(&key) {
+        if state.entries.len() >= MAX_HOST_CACHE_ENTRIES && !state.entries.contains_key(&normalized)
+        {
             if let Some(oldest_key) = state
                 .entries
                 .iter()
@@ -116,7 +131,7 @@ impl HostResolutionCache {
             }
         }
         state.entries.insert(
-            key,
+            normalized,
             HostCacheEntry {
                 host,
                 expires_at: now + ttl,
@@ -125,7 +140,7 @@ impl HostResolutionCache {
     }
 
     pub(crate) fn invalidate(&self, key: &str) {
-        let normalized = key.trim().to_ascii_lowercase();
+        let normalized = normalize_cache_key(key);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.entries.remove(&normalized);
         crate::client::shrink_map_if_oversized(&mut state.entries);
@@ -158,74 +173,89 @@ impl HostResolutionCache {
 
     /// Look up `key` in the cache, coalescing concurrent misses via a
     /// `watch` channel so only one overlay query runs per identity key at a time.
+    ///
+    /// If the singleflight leader future is cancelled or panics before resolving,
+    /// waiters observe [`InFlightOutcome::Cancelled`] and loop to elect a new
+    /// leader rather than treating cancellation as an authoritative negative miss.
     pub(crate) async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Option<String>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Option<String>>,
     {
-        if let Some(cached) = self.get(key) {
-            return cached;
-        }
-
-        enum SingleflightRole {
-            Wait(tokio::sync::watch::Receiver<Option<Option<String>>>),
-            Lead(tokio::sync::watch::Sender<Option<Option<String>>>),
-        }
-
-        let role = {
-            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rx) = inflight.get(key) {
-                SingleflightRole::Wait(rx.clone())
-            } else {
-                let (tx, rx) = tokio::sync::watch::channel(None);
-                inflight.insert(key.to_string(), rx);
-                SingleflightRole::Lead(tx)
+        let normalized = normalize_cache_key(key);
+        loop {
+            if let Some(cached) = self.get(&normalized) {
+                return cached;
             }
-        };
 
-        match role {
-            SingleflightRole::Lead(tx) => {
-                struct InFlightCleanup<'a> {
-                    cache: &'a HostResolutionCache,
-                    key: String,
-                    tx: Option<tokio::sync::watch::Sender<Option<Option<String>>>>,
+            enum SingleflightRole {
+                Wait(tokio::sync::watch::Receiver<InFlightOutcome>),
+                Lead(tokio::sync::watch::Sender<InFlightOutcome>),
+            }
+
+            let role = {
+                let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rx) = inflight.get(&normalized) {
+                    SingleflightRole::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(InFlightOutcome::Pending);
+                    inflight.insert(normalized.clone(), rx);
+                    SingleflightRole::Lead(tx)
                 }
-                impl Drop for InFlightCleanup<'_> {
-                    fn drop(&mut self) {
-                        let mut inflight = self
-                            .cache
-                            .inflight
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        inflight.remove(&self.key);
-                        crate::client::shrink_map_if_oversized(&mut inflight);
-                        if let Some(tx) = self.tx.take() {
-                            let _ = tx.send(Some(None));
+            };
+
+            match role {
+                SingleflightRole::Lead(tx) => {
+                    struct InFlightCleanup<'a> {
+                        cache: &'a HostResolutionCache,
+                        key: String,
+                        tx: Option<tokio::sync::watch::Sender<InFlightOutcome>>,
+                    }
+                    impl Drop for InFlightCleanup<'_> {
+                        fn drop(&mut self) {
+                            let mut inflight = self
+                                .cache
+                                .inflight
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            inflight.remove(&self.key);
+                            crate::client::shrink_map_if_oversized(&mut inflight);
+                            if let Some(tx) = self.tx.take() {
+                                let _ = tx.send(InFlightOutcome::Cancelled);
+                            }
                         }
                     }
+                    let mut cleanup = InFlightCleanup {
+                        cache: self,
+                        key: normalized.clone(),
+                        tx: Some(tx),
+                    };
+                    let fetched = fetch().await;
+                    self.insert(normalized, fetched.clone());
+                    if let Some(tx) = cleanup.tx.take() {
+                        let _ = tx.send(InFlightOutcome::Resolved(fetched.clone()));
+                    }
+                    return fetched;
                 }
-                let mut cleanup = InFlightCleanup {
-                    cache: self,
-                    key: key.to_string(),
-                    tx: Some(tx),
-                };
-                let fetched = fetch().await;
-                self.insert(key.to_string(), fetched.clone());
-                if let Some(tx) = cleanup.tx.take() {
-                    let _ = tx.send(Some(fetched.clone()));
-                }
-                fetched
-            }
-            SingleflightRole::Wait(mut rx) => {
-                if let Some(result) = rx.borrow().clone() {
-                    return result;
-                }
-                if rx.changed().await.is_ok() {
-                    if let Some(result) = rx.borrow().clone() {
-                        return result;
+                SingleflightRole::Wait(mut rx) => {
+                    let outcome = {
+                        let current = rx.borrow().clone();
+                        match current {
+                            InFlightOutcome::Pending => {
+                                if rx.changed().await.is_ok() {
+                                    rx.borrow().clone()
+                                } else {
+                                    InFlightOutcome::Cancelled
+                                }
+                            }
+                            other => other,
+                        }
+                    };
+                    match outcome {
+                        InFlightOutcome::Resolved(result) => return result,
+                        InFlightOutcome::Cancelled | InFlightOutcome::Pending => continue,
                     }
                 }
-                self.get(key).flatten()
             }
         }
     }
@@ -730,11 +760,21 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         token: &AdvertisementToken,
     ) -> Result<String, MessageBoxError> {
         // Read the actual source satoshis from the advertisement output in `token.beef`
-        // (falling back to 1 sat only if unavailable) so sighash matches any funding amount.
-        let source_satoshis = parse_beef_transaction(&token.beef)
-            .ok()
-            .and_then(|tx| tx.outputs.get(token.output_index as usize)?.satoshis)
-            .unwrap_or(1);
+        // so sighash matches any funding amount; fail fast rather than signing with a
+        // fabricated 1-sat value if the token BEEF or output index is malformed.
+        let source_tx = parse_beef_transaction(&token.beef).map_err(|e| {
+            MessageBoxError::Overlay(format!("parse advertisement token BEEF: {e}"))
+        })?;
+        let source_satoshis = source_tx
+            .outputs
+            .get(token.output_index as usize)
+            .and_then(|output| output.satoshis)
+            .ok_or_else(|| {
+                MessageBoxError::Overlay(format!(
+                    "advertisement token BEEF missing output {} or satoshis",
+                    token.output_index
+                ))
+            })?;
 
         // Step 1: create a signable (unsigned) transaction spending the advertisement UTXO.
         // unlocking_script_length: 74 = 1 push byte + up to 72 DER sig bytes + 1 sighash byte.
@@ -837,7 +877,10 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 MessageBoxError::Overlay(format!("broadcast failed: {}", e.description))
             })?;
 
-        self.host_cache.clear();
+        match self.get_identity_key().await {
+            Ok(identity_key) => self.host_cache.invalidate(&identity_key),
+            Err(_) => self.host_cache.clear(),
+        }
         Ok(txid)
     }
 }
@@ -1275,5 +1318,122 @@ mod tests {
     #[allow(dead_code)]
     fn list_registered_devices_compiles(client: &MessageBoxClient<ArcWallet>) {
         let _fut = client.list_registered_devices(None);
+    }
+
+    /// P1-6: cancelling the singleflight leader must NOT poison coalesced waiters
+    /// with a negative miss; waiters elect a new leader and resolve the host.
+    /// Keys are normalized symmetrically across `get`, `insert`, `get_or_fetch`,
+    /// and `invalidate`.
+    #[tokio::test]
+    async fn host_resolution_cache_cancellation_elects_new_leader_and_normalizes_keys() {
+        let cache = HostResolutionCache::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let cache_leader = cache.clone();
+        let leader = tokio::spawn(async move {
+            cache_leader
+                .get_or_fetch("  03ABCD  ", || async move {
+                    let _ = started_tx.send(());
+                    let _ = never_rx.await;
+                    None
+                })
+                .await
+        });
+
+        started_rx.await.expect("leader entered fetch");
+
+        let cache_waiter = cache.clone();
+        let waiter = tokio::spawn(async move {
+            cache_waiter
+                .get_or_fetch("03abcd", || async {
+                    Some("https://recovered.example".to_string())
+                })
+                .await
+        });
+
+        // Give the waiter a moment to attach to the leader's watch channel, then abort leader.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let resolved = waiter.await.expect("waiter task completed");
+        assert_eq!(
+            resolved.as_deref(),
+            Some("https://recovered.example"),
+            "waiter must elect a new leader instead of observing a poisoned negative miss"
+        );
+
+        // Symmetric normalization across get and invalidate.
+        assert_eq!(
+            cache.get("03ABCD"),
+            Some(Some("https://recovered.example".to_string()))
+        );
+        assert_eq!(
+            cache.get("  03AbCd "),
+            Some(Some("https://recovered.example".to_string()))
+        );
+        cache.invalidate("03ABCD");
+        assert_eq!(cache.get("03abcd"), None);
+    }
+
+    /// P1-7: `revoke_host_advertisement` fails fast with `Overlay` error if
+    /// `token.beef` cannot be parsed or `output_index` is out of bounds, rather
+    /// than silently defaulting `source_satoshis` to 1.
+    #[tokio::test]
+    async fn revoke_host_advertisement_fails_fast_on_malformed_beef_or_missing_output() {
+        let wallet = ArcWallet::deterministic();
+        let client = MessageBoxClient::new(
+            "https://example.com".to_string(),
+            wallet,
+            None,
+            Network::Mainnet,
+        );
+
+        let bad_beef_token = AdvertisementToken {
+            txid: "00".repeat(32),
+            output_index: 0,
+            locking_script: "51".to_string(),
+            beef: vec![0xde, 0xad, 0xbe, 0xef],
+            host: "https://example.com".to_string(),
+        };
+        let err = client
+            .revoke_host_advertisement(&bad_beef_token)
+            .await
+            .expect_err("malformed BEEF must fail fast");
+        assert!(
+            matches!(err, MessageBoxError::Overlay(ref m) if m.contains("parse advertisement token BEEF")),
+            "{err:?}"
+        );
+
+        // Valid BEEF with 1 output, but token claims output_index = 5.
+        let mut tx = Transaction::new();
+        tx.outputs.push(bsv::transaction::TransactionOutput {
+            satoshis: Some(1),
+            locking_script: LockingScript::from_hex("51").expect("op_true"),
+            change: false,
+        });
+        let raw = tx.to_bytes().expect("tx bytes");
+        let mut beef = bsv::transaction::Beef::new(bsv::transaction::beef::BEEF_V2);
+        beef.merge_raw_tx(&raw, None).expect("merge");
+        let mut beef_bytes = Vec::new();
+        beef.to_binary(&mut beef_bytes).expect("beef bytes");
+
+        let oob_token = AdvertisementToken {
+            txid: tx.id().expect("txid"),
+            output_index: 5,
+            locking_script: "51".to_string(),
+            beef: beef_bytes,
+            host: "https://example.com".to_string(),
+        };
+        let err = client
+            .revoke_host_advertisement(&oob_token)
+            .await
+            .expect_err("out-of-bounds output_index must fail fast");
+        assert!(
+            matches!(err, MessageBoxError::Overlay(ref m) if m.contains("missing output 5")),
+            "{err:?}"
+        );
     }
 }

@@ -115,6 +115,20 @@ impl<W> PinnedWallet<W> {
         }
     }
 
+    /// Human-readable description of the active pinning policy whenever this
+    /// wallet guards a relay auth channel (`Static` or `DynamicOrigin`, even
+    /// before Request #1 populates TOFU). Returns `None` only for `PinPolicy::None`.
+    fn enforced_pin_label(&self) -> Option<String> {
+        match &self.policy {
+            PinPolicy::None => None,
+            PinPolicy::Static(pin) => Some(pin.clone()),
+            PinPolicy::DynamicOrigin { origin, .. } => Some(
+                self.current_pin()
+                    .unwrap_or_else(|| format!("origin {origin} (pre-TOFU)")),
+            ),
+        }
+    }
+
     /// Check whether the current pin allows proving a certificate to, or
     /// signing for, `peer` (hex). Returns `Err(expected_pin)` when refused.
     fn check_peer(&self, peer: &str) -> Result<(), String> {
@@ -144,10 +158,14 @@ impl<W> PinnedWallet<W> {
     /// auth channel failure whose own text carries this wallet's refusal: the
     /// server it names had proved a key other than the pin. Any other error
     /// unchanged.
+    ///
+    /// Parses `self.marker` even if a dynamic pin was cleared/evicted between
+    /// `check_peer` and `classify`, so the internal random marker token never
+    /// leaks into user-facing errors.
     pub(crate) fn classify(&self, error: MessageBoxError) -> MessageBoxError {
-        let Some(pin) = self.current_pin() else {
+        if matches!(self.policy, PinPolicy::None) {
             return error;
-        };
+        }
         let (MessageBoxError::Auth(text) | MessageBoxError::WebSocket(text)) = &error else {
             return error;
         };
@@ -158,7 +176,17 @@ impl<W> PinnedWallet<W> {
         if peer.is_empty() {
             return error;
         }
-        MessageBoxError::relay_identity_mismatch(pin, Some(normalize_identity_key(&peer)))
+        let expected = self.current_pin().unwrap_or_else(|| {
+            rest.split_once("; the client is pinned to relay ")
+                .map(|(_, tail)| {
+                    tail.chars()
+                        .take_while(char::is_ascii_hexdigit)
+                        .collect::<String>()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "<evicted-pin>".to_string())
+        });
+        MessageBoxError::relay_identity_mismatch(expected, Some(normalize_identity_key(&peer)))
     }
 
     /// `provider`, refusing without calling it any verifier but the pinned
@@ -191,7 +219,7 @@ where
         args: CreateActionArgs,
         orig: Option<&str>,
     ) -> Result<CreateActionResult, WalletError> {
-        if let Some(pin) = self.current_pin() {
+        if let Some(pin) = self.enforced_pin_label() {
             return Err(WalletError::Internal(format!(
                 "the client is pinned to relay {pin}: the relay auth channel never pays"
             )));
@@ -240,7 +268,7 @@ where
         args: RevealCounterpartyKeyLinkageArgs,
         orig: Option<&str>,
     ) -> Result<RevealCounterpartyKeyLinkageResult, WalletError> {
-        if let Some(pin) = self.current_pin() {
+        if let Some(pin) = self.enforced_pin_label() {
             return Err(self.refused_by_pin("key linkage", &pin));
         }
         self.inner.reveal_counterparty_key_linkage(args, orig).await
@@ -250,7 +278,7 @@ where
         args: RevealSpecificKeyLinkageArgs,
         orig: Option<&str>,
     ) -> Result<RevealSpecificKeyLinkageResult, WalletError> {
-        if let Some(pin) = self.current_pin() {
+        if let Some(pin) = self.enforced_pin_label() {
             return Err(self.refused_by_pin("key linkage", &pin));
         }
         self.inner.reveal_specific_key_linkage(args, orig).await
@@ -834,7 +862,7 @@ mod tests {
             PrivateKey::from_bytes(&[1; 32]).expect("key"),
         ));
         let origin = "https://relay-tofu.example";
-        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores(origin);
+        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores();
         let transport = OriginPinnedFetch::new(
             inner,
             Some(origin.to_string()),
@@ -896,7 +924,7 @@ mod tests {
             PrivateKey::from_bytes(&[1; 32]).expect("key"),
         ));
         let primary = "https://primary.example";
-        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores(primary);
+        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores();
         let transport =
             OriginPinnedFetch::new(inner, Some(primary.to_string()), explicit_pins, tofu_pins);
 
@@ -910,5 +938,118 @@ mod tests {
             Arc::ptr_eq(&primary_fetcher, &primary_after),
             "primary origin fetcher was evicted by peer churn"
         );
+    }
+
+    /// P0-1: `PinnedWallet::for_origin` MUST refuse `create_action`,
+    /// `reveal_counterparty_key_linkage`, and `reveal_specific_key_linkage`
+    /// even BEFORE a TOFU pin exists (Request #1), and `classify` MUST still
+    /// strip the internal marker and surface `RelayIdentityMismatch` even if
+    /// the TOFU pin is later removed.
+    #[tokio::test]
+    async fn dynamic_origin_refuses_payments_and_linkage_pre_tofu_and_strips_marker_on_eviction() {
+        let inner = Arc::new(ProtoWallet::new(
+            PrivateKey::from_bytes(&[1; 32]).expect("key"),
+        ));
+        let origin = "https://relay-pre-tofu.example";
+        let (explicit_pins, tofu_pins) = crate::transport::RelayHttp::new_pin_stores();
+        let wallet =
+            PinnedWallet::for_origin(inner, origin.to_string(), explicit_pins, tofu_pins.clone());
+
+        // Pre-TOFU (no pin yet): payments and key linkage MUST still be refused.
+        let payment = wallet
+            .create_action(
+                CreateActionArgs {
+                    description: "402 retry".to_string(),
+                    input_beef: None,
+                    inputs: None,
+                    outputs: None,
+                    lock_time: None,
+                    version: None,
+                    labels: None,
+                    options: None,
+                    reference: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(payment, Err(WalletError::Internal(ref msg)) if msg.contains("never pays")),
+            "pre-TOFU DynamicOrigin must refuse create_action before reaching inner wallet: {payment:?}"
+        );
+
+        let counterparty_linkage = wallet
+            .reveal_counterparty_key_linkage(
+                RevealCounterpartyKeyLinkageArgs {
+                    counterparty: key(2),
+                    verifier: key(3),
+                    privileged_reason: None,
+                    privileged: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(counterparty_linkage, Err(WalletError::Internal(_))),
+            "pre-TOFU DynamicOrigin must refuse reveal_counterparty_key_linkage: {counterparty_linkage:?}"
+        );
+
+        let specific_linkage = wallet
+            .reveal_specific_key_linkage(
+                RevealSpecificKeyLinkageArgs {
+                    counterparty: Counterparty {
+                        counterparty_type: CounterpartyType::Other,
+                        public_key: Some(key(2)),
+                    },
+                    verifier: key(3),
+                    protocol_id: Protocol {
+                        security_level: 2,
+                        protocol: "auth message signature".to_string(),
+                    },
+                    key_id: "1".to_string(),
+                    privileged_reason: None,
+                    privileged: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(specific_linkage, Err(WalletError::Internal(_))),
+            "pre-TOFU DynamicOrigin must refuse reveal_specific_key_linkage: {specific_linkage:?}"
+        );
+
+        // Record a TOFU pin, trigger a mismatch refusal, then remove the pin
+        // before calling `classify`. The internal random marker MUST NOT leak.
+        let relay = key(2);
+        let impostor = key(3);
+        tofu_pins
+            .verify_or_insert(origin.to_string(), relay.to_der_hex())
+            .expect("pin");
+        let refusal = wallet
+            .create_signature(signature_for(&impostor), None)
+            .await
+            .expect_err("impostor refused");
+        let raw_msg = refusal.to_string();
+        assert!(
+            raw_msg.contains(wallet.marker.as_ref()),
+            "refusal carries marker"
+        );
+        tofu_pins.remove(origin);
+        assert!(wallet.current_pin().is_none());
+
+        let classified = wallet.classify(MessageBoxError::Auth(raw_msg));
+        match classified {
+            MessageBoxError::RelayIdentityMismatch(err) => {
+                assert_eq!(err.expected, relay.to_der_hex());
+                assert_eq!(
+                    err.observed.as_deref(),
+                    Some(impostor.to_der_hex().as_str())
+                );
+                assert!(
+                    !err.to_string().contains(wallet.marker.as_ref()),
+                    "internal marker leaked: {err}"
+                );
+            }
+            other => panic!("expected RelayIdentityMismatch after pin removal, got {other:?}"),
+        }
     }
 }

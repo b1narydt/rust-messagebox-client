@@ -427,9 +427,11 @@ async fn a_live_send_and_its_fallback_share_one_rate_deadline() {
     sender.disconnect_web_socket().await.expect("disconnect");
 }
 
-/// A socket open to one relay serves a live send that names another host.
-/// The first relay's rate refusal holds that relay, not the named host, and a
-/// held relay stops the next live send before it reaches the socket.
+/// P1-3: A socket open to one relay MUST NOT be used for a live send that
+/// explicitly targets a different `override_host` (routing directly via HTTP
+/// instead of leaking metadata/ciphertext onto the wrong relay). For live sends
+/// targeting the socket's own relay, a rate refusal holds that relay and stops
+/// the next live send before it reaches the socket.
 #[tokio::test]
 async fn a_live_send_spends_the_budget_of_the_relay_its_socket_serves() {
     let mut relay = Relay::boot_answering(
@@ -439,6 +441,13 @@ async fn a_live_send_spends_the_budget_of_the_relay_its_socket_serves() {
     .await;
     let other = "http://127.0.0.1:9";
     let http = ScriptedTransport::new();
+    // 1st HTTP call: direct persisted route to `other` (bypasses `relay` socket).
+    http.push(
+        200,
+        &[],
+        json!({"status":"success","message":"sent","results":[{"messageId":"id-other"}]}),
+    );
+    // 2nd HTTP call: fallback to `relay.url` after `relay` refuses over WS.
     http.push(
         200,
         &[],
@@ -451,7 +460,34 @@ async fn a_live_send_spends_the_budget_of_the_relay_its_socket_serves() {
         .await
         .expect("socket at the relay");
     let recipient = identity_of(OTHER_KEY).await;
-    let send = |id| {
+
+    // Different `override_host` MUST NOT touch `relay`'s socket.
+    let to_other = within(sender.send_live_message(
+        &recipient,
+        "inbox",
+        "hello-other",
+        true,
+        false,
+        Some("id-other"),
+        Some(other),
+    ))
+    .await;
+    assert!(
+        matches!(to_other, Ok(DeliveryMode::Persisted { .. })),
+        "{to_other:?}"
+    );
+    assert!(
+        relay.settled_send().await.is_none(),
+        "live send targeting a different override_host must not emit onto relay's socket"
+    );
+    assert_eq!(http.sent().len(), 1);
+    assert!(http.sent()[0].url.starts_with(other));
+
+    // Same-host live send hits `relay`'s socket, gets refused with `rate_limited`,
+    // holds `relay.url`, so with `rate_limit_wait == 0` even the HTTP fallback
+    // on `relay.url` immediately fails with `RateLimited` without hitting HTTP.
+    let relay_url = relay.url.clone();
+    let send_same = |id| {
         sender.send_live_message(
             &recipient,
             "inbox",
@@ -459,19 +495,15 @@ async fn a_live_send_spends_the_budget_of_the_relay_its_socket_serves() {
             true,
             false,
             Some(id),
-            Some(other),
+            Some(relay_url.as_str()),
         )
     };
-
-    let first = within(send("id-a")).await;
+    let first = within(send_same("id-a")).await;
     assert!(
-        matches!(first, Ok(DeliveryMode::Persisted { .. })),
+        matches!(first, Err(MessageBoxError::RateLimited(_))),
         "{first:?}"
     );
     assert!(relay.settled_send().await.is_some(), "sent on the socket");
-    let fallback: Vec<_> = http.sent().into_iter().map(|r| r.url).collect();
-    assert_eq!(fallback.len(), 1, "{fallback:?}");
-    assert!(fallback[0].starts_with(other), "{fallback:?}");
     let now = tokio::time::Instant::now();
     assert!(
         sender
@@ -482,7 +514,8 @@ async fn a_live_send_spends_the_budget_of_the_relay_its_socket_serves() {
         "the socket's relay is held"
     );
 
-    let second = within(send("id-b")).await;
+    // Subsequent live send to `relay.url` is blocked by the rate gate before emitting.
+    let second = within(send_same("id-b")).await;
     assert!(
         matches!(second, Err(MessageBoxError::RateLimited(_))),
         "{second:?}"
@@ -557,7 +590,10 @@ async fn a_reconnect_fails_the_sends_waiting_on_the_old_socket() {
     })
     .await;
 
-    let dial = sender.ws_dial(None).await.expect("dial");
+    let epoch = sender
+        .ws_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let dial = sender.ws_dial(None, epoch).await.expect("dial");
     within(reconnect_ws(
         &sender.ws_state,
         &sender.subscriptions,
@@ -566,6 +602,8 @@ async fn a_reconnect_fails_the_sends_waiting_on_the_old_socket() {
         &sender.ws_connections,
         &sender.ws_dial_lock,
         &sender.reconnect_active,
+        &sender.ws_session_epoch,
+        epoch,
         &dial,
         true,
     ))
@@ -1078,7 +1116,10 @@ async fn leave_room_during_reconnect_does_not_resurrect_subscription() {
     })
     .await;
 
-    let dial = c.ws_dial(None).await.expect("dial");
+    let epoch = c
+        .ws_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let dial = c.ws_dial(None, epoch).await.expect("dial");
     // Drop the subscription handle right as reconnect runs.
     let reconnect_fut = reconnect_ws(
         &c.ws_state,
@@ -1088,6 +1129,8 @@ async fn leave_room_during_reconnect_does_not_resurrect_subscription() {
         &c.ws_connections,
         &c.ws_dial_lock,
         &c.reconnect_active,
+        &c.ws_session_epoch,
+        epoch,
         &dial,
         true,
     );
@@ -1266,4 +1309,64 @@ async fn send_only_client_spawns_no_reconnect_supervisor() {
     );
 
     sender.disconnect_web_socket().await.expect("disconnect");
+}
+
+/// P0-2: Dropping a `SubscriptionHandle` while `ws_state` is locked (causing
+/// `try_lock()` to fail) MUST spawn async cleanup to detach the callback and
+/// leave the room once `ws_state` is released, rather than leaking a zombie
+/// callback on the socket.
+#[tokio::test]
+async fn subscription_handle_drop_under_ws_state_contention_still_detaches_callback() {
+    let relay = Relay::boot(AuthSocketServer::new()).await;
+    let room = format!("{}-inbox", identity_of(CLIENT_KEY).await);
+    let sender_key = identity_of(OTHER_KEY).await;
+
+    let c = client(&relay.url)
+        .with_transport(ScriptedTransport::new())
+        .with_poll_interval(Duration::from_secs(60));
+
+    let sentinel = Arc::new(());
+    let weak = Arc::downgrade(&sentinel);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let handle = within(c.listen_for_live_messages_scoped(
+        "inbox",
+        Arc::new(move |msg: bsv::remittance::types::PeerMessage| {
+            let _hold = &sentinel;
+            let _ = tx.send(msg.body);
+        }),
+        None,
+    ))
+    .await
+    .expect("listen");
+    relay.wait_for_member(&room).await;
+
+    // Hold `ws_state` across the synchronous drop so `try_lock()` fails!
+    let ws_guard = c.ws_state.lock().await;
+    drop(handle);
+    drop(ws_guard);
+
+    // Wait for the spawned async teardown task to release the callback closure.
+    within(async {
+        while weak.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        weak.strong_count(),
+        0,
+        "callback must be detached even when ws_state was contended during Drop"
+    );
+
+    relay
+        .push_to_room(&room, "after-drop", &sender_key, "should-not-deliver")
+        .await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "detached subscriber must not receive messages after Drop under contention"
+    );
+
+    c.disconnect_web_socket().await.expect("disconnect");
 }

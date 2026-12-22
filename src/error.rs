@@ -38,6 +38,58 @@ pub struct RelayHostRefusedError {
     pub requested: String,
 }
 
+/// Stage at which a multi-step financial workflow failed after funds already moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialCompletionStage {
+    /// On-chain payment succeeded, but sending the `"paid"` response failed.
+    PaidButResponseFailed,
+    /// On-chain payment and `"paid"` response succeeded, but acknowledging the request failed.
+    PaidButAckFailed,
+    /// Incoming payment was internalized and the refund was sent, but acknowledging the original payment failed.
+    RefundedButAckFailed,
+}
+
+impl std::fmt::Display for PartialCompletionStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PaidButResponseFailed => {
+                f.write_str("payment sent, but sending paid response failed")
+            }
+            Self::PaidButAckFailed => {
+                f.write_str("payment and paid response sent, but acknowledging request failed")
+            }
+            Self::RefundedButAckFailed => {
+                f.write_str("payment internalized and refunded, but acknowledging payment failed")
+            }
+        }
+    }
+}
+
+/// Structured error returned when a multi-step payment or refund workflow fails
+/// **after** funds have already been sent.
+///
+/// Do **not** blindly initiate a new payment or refund across process restarts
+/// when you receive this error; in-process retries on the same
+/// [`MessageBoxClient`](crate::MessageBoxClient) skip the already-completed
+/// spend step and retry only the remaining notification/acknowledgment step.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error(
+    "partial completion ({stage}) for {identifier}{}: {cause}",
+    payment_message_id
+        .as_deref()
+        .map(|id| format!(" (payment message {id})"))
+        .unwrap_or_default()
+)]
+pub struct PartialCompletionError {
+    pub stage: PartialCompletionStage,
+    /// `request_id` (for payment requests) or `message_id` (for payment rejections).
+    pub identifier: String,
+    /// Outbound payment/refund message ID if produced by the completed spend step.
+    pub payment_message_id: Option<String>,
+    /// Underlying relay/network error message from the failed post-spend step.
+    pub cause: String,
+}
+
 /// Unified error type for all MessageBox client operations.
 ///
 /// Uses `String` variants for wallet and auth errors to avoid tight coupling
@@ -83,6 +135,10 @@ pub enum MessageBoxError {
     /// host; `requested` is the host or URL that was refused.
     #[error("{0}")]
     RelayHostRefused(Box<RelayHostRefusedError>),
+    /// A multi-step payment or refund workflow succeeded in sending funds,
+    /// but a subsequent response or acknowledgment call failed.
+    #[error("{0}")]
+    PartialCompletion(Box<PartialCompletionError>),
     #[error("encryption error: {0}")]
     Encryption(String),
     #[error("JSON parse error: {0}")]
@@ -131,6 +187,22 @@ impl MessageBoxError {
         Self::RelayHostRefused(Box::new(RelayHostRefusedError {
             pinned: pinned.into(),
             requested: requested.into(),
+        }))
+    }
+
+    /// Construct a boxed [`MessageBoxError::PartialCompletion`] error.
+    #[must_use]
+    pub fn partial_completion(
+        stage: PartialCompletionStage,
+        identifier: impl Into<String>,
+        payment_message_id: Option<String>,
+        cause: impl Into<String>,
+    ) -> Self {
+        Self::PartialCompletion(Box::new(PartialCompletionError {
+            stage,
+            identifier: identifier.into(),
+            payment_message_id,
+            cause: cause.into(),
         }))
     }
 

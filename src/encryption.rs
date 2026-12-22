@@ -53,15 +53,6 @@ enum MessageField {
     Other(serde_json::Value),
 }
 
-impl MessageField {
-    fn into_string(self) -> String {
-        match self {
-            MessageField::String(s) => s,
-            MessageField::Other(v) => v.to_string(),
-        }
-    }
-}
-
 /// Typed field for `"encryptedMessage"` in a BRC-78 envelope.
 enum EncryptedField {
     Base64(String),
@@ -388,8 +379,26 @@ pub async fn try_decrypt_message_typed<W: WalletInterface>(
         // Case 1: payment envelope wrapper — unwrap iteratively up to
         // MAX_ENVELOPE_UNWRAP_DEPTH layers.
         if let Some(inner) = probe.message {
-            current = std::borrow::Cow::Owned(inner.into_string());
-            continue;
+            match inner {
+                MessageField::String(s) => {
+                    current = std::borrow::Cow::Owned(s);
+                    continue;
+                }
+                MessageField::Other(val) => {
+                    let is_envelope_object = matches!(
+                        &val,
+                        serde_json::Value::Object(map)
+                            if map.contains_key("message")
+                                || map.contains_key("encryptedMessage")
+                    );
+                    let serialized = val.to_string();
+                    if is_envelope_object {
+                        current = std::borrow::Cow::Owned(serialized);
+                        continue;
+                    }
+                    return DecryptOutcome::Plaintext(serialized);
+                }
+            }
         }
 
         // Case 2: encrypted body — decrypt directly from the already-parsed
@@ -719,6 +728,37 @@ mod tests {
         assert!(
             !outcome.is_authenticated(),
             "depth-exceeded nested envelope must not authenticate"
+        );
+    }
+
+    /// P2-1: non-envelope JSON objects under `"message"` short-circuit as plaintext
+    /// without redundant re-parsing, while object values carrying `"encryptedMessage"`
+    /// still unwrap and authenticate.
+    #[tokio::test]
+    async fn try_decrypt_short_circuits_non_envelope_object_and_decrypts_nested_object() {
+        let sender = make_wallet();
+        let receiver = make_wallet();
+        let sender_pk = identity_hex(&sender).await;
+        let receiver_pk = identity_hex(&receiver).await;
+
+        let plain_obj = serde_json::json!({"message": {"foo": "bar", "n": 42}}).to_string();
+        let plain_outcome =
+            try_decrypt_message_typed(&receiver, &plain_obj, &sender_pk, None).await;
+        assert_eq!(
+            plain_outcome,
+            DecryptOutcome::Plaintext(serde_json::json!({"foo": "bar", "n": 42}).to_string())
+        );
+
+        let encrypted = encrypt_body(&sender, "nested secret", &receiver_pk, None)
+            .await
+            .expect("encrypt");
+        let encrypted_val: serde_json::Value = serde_json::from_str(&encrypted).expect("json");
+        let wrapped_obj = serde_json::json!({"message": encrypted_val}).to_string();
+        let dec_outcome =
+            try_decrypt_message_typed(&receiver, &wrapped_obj, &sender_pk, None).await;
+        assert_eq!(
+            dec_outcome,
+            DecryptOutcome::Decrypted("nested secret".to_string())
         );
     }
 }

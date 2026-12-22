@@ -220,12 +220,14 @@ pub(crate) fn is_valid_compressed_pubkey_hex(key: &str) -> bool {
 }
 
 /// A relay host URL in the form two spellings of one host share: scheme and
-/// host lowercase, the scheme's default port dropped, no trailing slash.
+/// host lowercase, trailing DNS dots stripped, the scheme's default port
+/// dropped, no trailing slash.
 fn normalize_host(host: &str) -> String {
     let host = host.trim();
     match url::Url::parse(host) {
         Ok(url) => {
-            let mut normal = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+            let canonical_host = crate::host::canonical_url_host(&url).unwrap_or_default();
+            let mut normal = format!("{}://{canonical_host}", url.scheme());
             if let Some(port) = url.port() {
                 normal.push_str(&format!(":{port}"));
             }
@@ -358,16 +360,14 @@ impl RateGate {
     }
 }
 
-/// Extract the canonical origin (`scheme://host[:port]`) for a URL.
+/// Extract the canonical origin (`scheme://host[:port]`) for a URL,
+/// stripping trailing DNS root dots from domain hostnames.
 pub(crate) fn url_origin(url: &str) -> String {
     let trimmed = url.trim();
     match url::Url::parse(trimmed) {
         Ok(parsed) => {
-            let mut out = format!(
-                "{}://{}",
-                parsed.scheme(),
-                parsed.host_str().unwrap_or_default()
-            );
+            let canonical_host = crate::host::canonical_url_host(&parsed).unwrap_or_default();
+            let mut out = format!("{}://{canonical_host}", parsed.scheme());
             if let Some(port) = parsed.port() {
                 out.push(':');
                 out.push_str(&port.to_string());
@@ -378,84 +378,55 @@ pub(crate) fn url_origin(url: &str) -> String {
     }
 }
 
-/// Maximum number of explicit per-origin identity pins stored by [`RelayHttp`].
-const MAX_EXPLICIT_ORIGIN_PINS: usize = 32;
-
 /// Maximum number of automatic per-origin TOFU identity pins stored by [`RelayHttp`].
-const MAX_TOFU_ORIGIN_PINS: usize = 256;
+///
+/// Once saturated, new unpinned origins are refused fail-closed rather than
+/// silently evicting an existing TOFU pin (which would enable pin-eviction MITM
+/// downgrade attacks via attacker-controlled overlay host advertisements).
+const MAX_TOFU_ORIGIN_PINS: usize = 1_024;
 
-struct PinEntry {
-    key: String,
-    last_used: std::sync::atomic::AtomicU64,
-}
-
-/// Bounded per-origin identity pin map with LRU eviction that never evicts the
-/// client's primary relay origin.
+/// Per-origin relay identity pin store.
+///
+/// - Explicit caller-supplied pins (`max_entries: None`) are never evicted.
+/// - Automatic TOFU pins (`max_entries: Some(cap)`) fail closed on capacity
+///   saturation so an attacker cannot flood distinct origins to evict and
+///   downgrade an existing relay's pin.
 pub(crate) struct PinStore {
-    entries: std::sync::RwLock<HashMap<String, PinEntry>>,
-    max_entries: usize,
-    primary_origin: Option<String>,
-    clock: std::sync::atomic::AtomicU64,
+    entries: std::sync::RwLock<HashMap<String, String>>,
+    max_entries: Option<usize>,
 }
 
 impl PinStore {
-    pub(crate) fn new(max_entries: usize, primary_origin: Option<String>) -> Self {
+    /// Create a non-evictable pin store for caller-configured explicit pins.
+    pub(crate) fn unbounded() -> Self {
         Self {
             entries: std::sync::RwLock::new(HashMap::new()),
-            max_entries,
-            primary_origin,
-            clock: std::sync::atomic::AtomicU64::new(1),
+            max_entries: None,
         }
     }
 
-    fn tick(&self) -> u64 {
-        self.clock
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    /// Create a bounded fail-closed pin store for automatic TOFU pins.
+    pub(crate) fn bounded_fail_closed(max_entries: usize) -> Self {
+        Self {
+            entries: std::sync::RwLock::new(HashMap::new()),
+            max_entries: Some(max_entries),
+        }
     }
 
     pub(crate) fn get(&self, origin: &str) -> Option<String> {
         let map = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let entry = map.get(origin)?;
-        entry
-            .last_used
-            .store(self.tick(), std::sync::atomic::Ordering::Relaxed);
-        Some(entry.key.clone())
+        map.get(origin).cloned()
     }
 
     pub(crate) fn insert(&self, origin: String, key: String) {
         let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        let now = self.tick();
-        if let Some(existing) = map.get_mut(&origin) {
-            existing.key = key;
-            existing
-                .last_used
-                .store(now, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        if map.len() >= self.max_entries {
-            let evict = map
-                .iter()
-                .filter(|(k, _)| self.primary_origin.as_deref() != Some(k.as_str()))
-                .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
-                .or_else(|| {
-                    map.iter()
-                        .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
-                })
-                .map(|(k, _)| k.clone());
-            if let Some(evict_key) = evict {
-                map.remove(&evict_key);
-            }
-        }
-        map.insert(
-            origin,
-            PinEntry {
-                key,
-                last_used: std::sync::atomic::AtomicU64::new(now),
-            },
-        );
+        map.insert(origin, key);
     }
 
     /// Atomically verify an existing pin or record `observed_key` on first contact.
+    ///
+    /// If the store is bounded and at capacity for a new unpinned origin, fails
+    /// closed rather than silently evicting another origin's pin.
     pub(crate) fn verify_or_insert(
         &self,
         origin: String,
@@ -465,35 +436,29 @@ impl PinStore {
             return check_relay_identity(Some(&pinned), Some(&observed_key));
         }
         let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        let now = self.tick();
         if let Some(existing) = map.get(&origin) {
-            existing
-                .last_used
-                .store(now, std::sync::atomic::Ordering::Relaxed);
-            return check_relay_identity(Some(&existing.key), Some(&observed_key));
+            return check_relay_identity(Some(existing), Some(&observed_key));
         }
-        if map.len() >= self.max_entries {
-            let evict = map
-                .iter()
-                .filter(|(k, _)| self.primary_origin.as_deref() != Some(k.as_str()))
-                .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
-                .or_else(|| {
-                    map.iter()
-                        .min_by_key(|(_, v)| v.last_used.load(std::sync::atomic::Ordering::Relaxed))
-                })
-                .map(|(k, _)| k.clone());
-            if let Some(evict_key) = evict {
-                map.remove(&evict_key);
+        if let Some(max) = self.max_entries {
+            if map.len() >= max {
+                return Err(MessageBoxError::Validation(format!(
+                    "TOFU relay identity pin store reached capacity ({max}); refusing unpinned origin {origin} to prevent silent pin eviction"
+                )));
             }
         }
-        map.insert(
-            origin,
-            PinEntry {
-                key: observed_key,
-                last_used: std::sync::atomic::AtomicU64::new(now),
-            },
-        );
+        map.insert(origin, observed_key);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove(&self, origin: &str) {
+        let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        map.remove(origin);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.read().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
@@ -527,19 +492,15 @@ impl RelayHttp {
         Self::with_shared_pins(
             transport,
             expected_server_key,
-            Arc::new(PinStore::new(MAX_EXPLICIT_ORIGIN_PINS, None)),
-            Arc::new(PinStore::new(MAX_TOFU_ORIGIN_PINS, None)),
+            Arc::new(PinStore::unbounded()),
+            Arc::new(PinStore::bounded_fail_closed(MAX_TOFU_ORIGIN_PINS)),
         )
     }
 
-    pub(crate) fn new_pin_stores(primary_host: &str) -> (Arc<PinStore>, Arc<PinStore>) {
-        let primary_origin = Some(url_origin(primary_host));
+    pub(crate) fn new_pin_stores() -> (Arc<PinStore>, Arc<PinStore>) {
         (
-            Arc::new(PinStore::new(
-                MAX_EXPLICIT_ORIGIN_PINS,
-                primary_origin.clone(),
-            )),
-            Arc::new(PinStore::new(MAX_TOFU_ORIGIN_PINS, primary_origin)),
+            Arc::new(PinStore::unbounded()),
+            Arc::new(PinStore::bounded_fail_closed(MAX_TOFU_ORIGIN_PINS)),
         )
     }
 
@@ -558,6 +519,14 @@ impl RelayHttp {
             rate_gate: RateGate::default(),
             rate_limit_wait: DEFAULT_RATE_LIMIT_WAIT,
         }
+    }
+
+    pub(crate) fn explicit_pins(&self) -> Arc<PinStore> {
+        self.server_identity_keys_by_host.clone()
+    }
+
+    pub(crate) fn tofu_pins(&self) -> Arc<PinStore> {
+        self.tofu_identity_keys_by_host.clone()
     }
 
     /// The same handle pinned to the relay at `host` that proves
@@ -584,6 +553,7 @@ impl RelayHttp {
     /// 1. Global pin (`expected_server_key`)
     /// 2. Explicit per-origin pin (`server_identity_keys_by_host`)
     /// 3. Automatic per-origin TOFU pin (`tofu_identity_keys_by_host`)
+    #[cfg(test)]
     pub(crate) fn expected_key_for_url(&self, url: &str) -> Option<String> {
         if let Some(global) = &self.expected_server_key {
             return Some(global.clone());
@@ -949,6 +919,91 @@ mod tests {
             response(502, &[], b"<html>bad gateway</html>").error("u"),
             MessageBoxError::Http(502, _)
         ));
+    }
+
+    /// P1-2: trailing dots on hostnames canonicalize to the same origin/host across
+    /// `normalize_host`, `url_origin`, `RateGate`, explicit pins, and TOFU pins.
+    #[tokio::test(start_paused = true)]
+    async fn trailing_dot_hostnames_canonicalize_identically_for_pins_and_rate_gate() {
+        assert_eq!(
+            normalize_host("https://Relay.Example.:443/sendMessage"),
+            normalize_host("https://relay.example/sendMessage")
+        );
+        assert_eq!(
+            url_origin("https://Relay.Example.:443/sendMessage"),
+            url_origin("https://relay.example/listMessages")
+        );
+
+        let gate = RateGate::default();
+        gate.hold("https://relay.example", Duration::from_secs(30), None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert!(matches!(
+            gate.wait("https://relay.example./", deadline).await,
+            Err(MessageBoxError::RateLimited(_))
+        ));
+        assert!(matches!(
+            gate.wait("https://Relay.Example.:443/", deadline).await,
+            Err(MessageBoxError::RateLimited(_))
+        ));
+
+        let transport = scripted::ScriptedTransport::new();
+        let key_a = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let http = RelayHttp::new(transport, None)
+            .with_server_identity_key_for_host("https://relay.example", key_a.to_string());
+        assert_eq!(
+            http.expected_key_for_url("https://relay.example./sendMessage")
+                .as_deref(),
+            Some(key_a)
+        );
+        assert!(matches!(
+            http.verify_and_pin_server_identity("https://relay.example./sendMessage", Some(key_b)),
+            Err(MessageBoxError::RelayIdentityMismatch(_))
+        ));
+    }
+
+    /// P0-1: explicit pin stores are unbounded (never evict pins), while TOFU pin
+    /// stores fail closed at capacity rather than evicting existing pins.
+    #[test]
+    fn explicit_pins_never_evict_and_tofu_fails_closed_at_capacity() {
+        let key_a = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let tofu = PinStore::bounded_fail_closed(2);
+        tofu.verify_or_insert("https://a.example".to_string(), key_a.to_string())
+            .expect("pin 1");
+        tofu.verify_or_insert("https://b.example".to_string(), key_b.to_string())
+            .expect("pin 2");
+        assert_eq!(tofu.len(), 2);
+
+        // Existing origins continue to verify and reject mismatches.
+        tofu.verify_or_insert("https://a.example".to_string(), key_a.to_string())
+            .expect("existing pin 1 ok");
+        assert!(matches!(
+            tofu.verify_or_insert("https://a.example".to_string(), key_b.to_string()),
+            Err(MessageBoxError::RelayIdentityMismatch(_))
+        ));
+
+        // A 3rd distinct origin at capacity MUST fail closed rather than evicting.
+        let overflow = tofu.verify_or_insert("https://c.example".to_string(), key_a.to_string());
+        assert!(
+            matches!(overflow, Err(MessageBoxError::Validation(_))),
+            "TOFU at capacity must fail closed: {overflow:?}"
+        );
+        assert_eq!(tofu.get("https://a.example").as_deref(), Some(key_a));
+        assert_eq!(tofu.get("https://b.example").as_deref(), Some(key_b));
+        assert!(tofu.get("https://c.example").is_none());
+
+        // Explicit pin store is unbounded and never evicts.
+        let explicit = PinStore::unbounded();
+        for i in 0..(MAX_TOFU_ORIGIN_PINS + 5) {
+            explicit.insert(format!("https://explicit-{i}.example"), key_a.to_string());
+        }
+        assert_eq!(explicit.len(), MAX_TOFU_ORIGIN_PINS + 5);
+        assert_eq!(
+            explicit.get("https://explicit-0.example").as_deref(),
+            Some(key_a)
+        );
     }
 }
 

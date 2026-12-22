@@ -333,6 +333,26 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         message_box: &str,
         override_host: Option<&str>,
     ) -> Result<crate::types::MessageBoxMultiQuote, MessageBoxError> {
+        self.get_message_box_quote_multi_with_hosts(recipients, message_box, override_host)
+            .await
+            .map(|(quote, _)| quote)
+    }
+
+    /// Internal sibling of [`Self::get_message_box_quote_multi`] that also
+    /// returns the exact host quoted for each recipient so batch sends reuse
+    /// the quoted host instead of re-resolving through the overlay.
+    pub(crate) async fn get_message_box_quote_multi_with_hosts(
+        &self,
+        recipients: &[&str],
+        message_box: &str,
+        override_host: Option<&str>,
+    ) -> Result<
+        (
+            crate::types::MessageBoxMultiQuote,
+            std::collections::HashMap<String, String>,
+        ),
+        MessageBoxError,
+    > {
         use crate::types::{MessageBoxMultiQuote, RecipientQuote};
         use std::collections::HashMap;
 
@@ -379,7 +399,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                                     recipient_fee: 0,
                                     status: format!("error: {e}"),
                                 },
-                                blocked: true,
+                                blocked: false,
                             });
                         }
                     };
@@ -395,7 +415,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                                 recipient_fee: 0,
                                 status: format!("error: {e}"),
                             },
-                            blocked: true,
+                            blocked: false,
                         });
                     }
 
@@ -403,7 +423,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                         .headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("x-bsv-auth-identity-key"))
-                        .map(|(_, v)| v.trim().to_string())
+                        .map(|(_, v)| crate::transport::normalize_identity_key(v))
                         .filter(|k| is_valid_compressed_pubkey_hex(k));
 
                     let parsed = match serde_json::from_slice::<QuoteResponse>(&response.body) {
@@ -419,7 +439,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                                     recipient_fee: 0,
                                     status: "parse_error".to_string(),
                                 },
-                                blocked: true,
+                                blocked: false,
                             });
                         }
                     };
@@ -439,7 +459,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                                 recipient_fee: 0,
                                 status: "invalid_fee".to_string(),
                             },
-                            blocked: true,
+                            blocked: false,
                         });
                     }
 
@@ -472,17 +492,31 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         let mut quotes_by_recipient: Vec<RecipientQuote> = Vec::with_capacity(recipients.len());
         let mut blocked_recipients: Vec<String> = Vec::new();
         let mut delivery_agent_identity_key_by_host: HashMap<String, String> = HashMap::new();
+        let mut host_by_recipient: HashMap<String, String> =
+            HashMap::with_capacity(recipients.len());
         let mut total_delivery_fee: i64 = 0;
         let mut total_recipient_fee: i64 = 0;
 
         for outcome in outcomes {
             let outcome = outcome?;
             if let Some(key) = outcome.agent_key {
-                delivery_agent_identity_key_by_host.insert(outcome.host, key);
+                if let Some(existing) = delivery_agent_identity_key_by_host.get(&outcome.host) {
+                    if !existing.eq_ignore_ascii_case(&key) {
+                        return Err(MessageBoxError::relay_identity_mismatch(
+                            existing.clone(),
+                            Some(key),
+                        ));
+                    }
+                } else {
+                    delivery_agent_identity_key_by_host.insert(outcome.host.clone(), key);
+                }
             }
+            host_by_recipient.insert(outcome.quote.recipient.clone(), outcome.host);
             if outcome.blocked {
                 blocked_recipients.push(outcome.quote.recipient.clone());
-            } else {
+            } else if outcome.quote.status == "always_allow"
+                || outcome.quote.status == "payment_required"
+            {
                 total_delivery_fee = total_delivery_fee
                     .checked_add(outcome.quote.delivery_fee)
                     .ok_or_else(|| {
@@ -501,16 +535,19 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .checked_add(total_recipient_fee)
             .ok_or_else(|| MessageBoxError::Validation("Multi-quote total fee overflow".into()))?;
 
-        Ok(MessageBoxMultiQuote {
-            quotes_by_recipient,
-            totals: Some(crate::types::SendListTotals {
-                delivery_fees: total_delivery_fee,
-                recipient_fees: total_recipient_fee,
-                total_for_payable_recipients,
-            }),
-            blocked_recipients,
-            delivery_agent_identity_key_by_host,
-        })
+        Ok((
+            MessageBoxMultiQuote {
+                quotes_by_recipient,
+                totals: Some(crate::types::SendListTotals {
+                    delivery_fees: total_delivery_fee,
+                    recipient_fees: total_recipient_fee,
+                    total_for_payable_recipients,
+                }),
+                blocked_recipients,
+                delivery_agent_identity_key_by_host,
+            },
+            host_by_recipient,
+        ))
     }
 
     /// Send an encrypted notification to multiple recipients.

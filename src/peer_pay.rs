@@ -862,13 +862,13 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         &self,
         on_payment: Arc<dyn Fn(IncomingPayment) + Send + Sync>,
     ) -> Result<(), MessageBoxError> {
-        let my_identity_key = self.get_identity_key().await.ok();
+        let my_identity_key = self.get_identity_key().await?;
         let wrapper: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
             if let Ok(token) = serde_json::from_str::<PaymentToken>(&msg.body) {
                 if is_structurally_valid_incoming_payment(
                     &token,
                     &msg.sender,
-                    my_identity_key.as_deref(),
+                    Some(my_identity_key.as_str()),
                 ) {
                     let incoming = IncomingPayment {
                         token,
@@ -946,7 +946,15 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // Verify BEEF structure, output index, satoshi amount, and BRC-29 P2PKH
         // script before handing raw bytes to the wallet.
         let _verified_amount = self.verify_incoming_payment_tx(payment).await?;
+        self.internalize_payment_verified(payment).await
+    }
 
+    /// Internalize a PeerPay token whose BEEF output and BRC-29 script have
+    /// already been verified by [`Self::verify_incoming_payment_tx`].
+    async fn internalize_payment_verified(
+        &self,
+        payment: &IncomingPayment,
+    ) -> Result<(), MessageBoxError> {
         let sender_pk = PublicKey::from_string(&payment.sender)
             .map_err(|e| MessageBoxError::Wallet(format!("invalid sender key: {e}")))?;
 
@@ -1003,8 +1011,22 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// - If the claimed JSON `token.amount` does not match the actual BRC-29
     ///   output satoshis in the BEEF transaction, aborts fail-closed without
     ///   internalizing, refunding, or acknowledging.
+    /// - If the refund succeeds but acknowledgment fails, returns
+    ///   [`MessageBoxError::PartialCompletion`] with stage
+    ///   [`crate::error::PartialCompletionStage::RefundedButAckFailed`].
+    ///   Retries within the same [`MessageBoxClient`] instance skip the already-sent
+    ///   refund and only re-attempt acknowledgment. Cross-restart idempotency is
+    ///   not persisted by this client; callers that persist retry state across
+    ///   process restarts MUST record `message_id` on `PartialCompletion` and
+    ///   only retry [`Self::acknowledge_message`].
     pub async fn reject_payment(&self, payment: &IncomingPayment) -> Result<(), MessageBoxError> {
-        let fresh = self.resolve_fresh_incoming_payment(payment, None).await?;
+        let already_refunded =
+            crate::client::lock_ids(&self.refunded_payments).contains(&payment.message_id);
+        let fresh = if already_refunded {
+            payment.clone()
+        } else {
+            self.resolve_fresh_incoming_payment(payment, None).await?
+        };
         let sender = fresh.sender.clone();
         let message_id = fresh.message_id.clone();
         self.reject_payment_with(
@@ -1033,18 +1055,32 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             "reject_payment",
         )?;
 
-        // CRITICAL (P0-1): Always derive the refund amount strictly from the
-        // cryptographically verified on-chain BEEF output, NEVER from the
-        // untrusted JSON `payment.token.amount` field!
-        let verified_amount = self.verify_incoming_payment_tx(payment).await?;
+        let already_refunded =
+            crate::client::lock_ids(&self.refunded_payments).contains(&payment.message_id);
 
-        if verified_amount < 2000 {
-            return acknowledge().await;
+        if !already_refunded {
+            // CRITICAL (P0-1): Always derive the refund amount strictly from the
+            // cryptographically verified on-chain BEEF output, NEVER from the
+            // untrusted JSON `payment.token.amount` field!
+            let verified_amount = self.verify_incoming_payment_tx(payment).await?;
+
+            if verified_amount < 2000 {
+                return acknowledge().await;
+            }
+
+            self.internalize_payment_verified(payment).await?;
+            refund(verified_amount - 1000).await?;
+            crate::client::lock_ids(&self.refunded_payments).insert(payment.message_id.clone());
         }
 
-        self.internalize_payment(payment).await?;
-        refund(verified_amount - 1000).await?;
-        acknowledge().await
+        acknowledge().await.map_err(|err| {
+            MessageBoxError::partial_completion(
+                crate::error::PartialCompletionStage::RefundedButAckFailed,
+                payment.message_id.clone(),
+                None,
+                err.to_string(),
+            )
+        })
     }
 
     /// List incoming payments from the `payment_inbox` using bounded pagination
@@ -1126,9 +1162,28 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         &self,
         message: &PeerMessage,
     ) -> Result<bool, MessageBoxError> {
+        self.acknowledge_notification_on_host(message, None).await
+    }
+
+    /// Acknowledge a notification message on one explicitly selected host
+    /// (or the default/multi-host path when `host_override` is `None`),
+    /// internalizing any embedded delivery-fee or basket-insertion payment.
+    ///
+    /// A pinned client refuses another host with
+    /// [`MessageBoxError::RelayHostRefused`] before inspecting or internalizing
+    /// the notification payment.
+    pub async fn acknowledge_notification_on_host(
+        &self,
+        message: &PeerMessage,
+        host_override: Option<&str>,
+    ) -> Result<bool, MessageBoxError> {
+        if let Some(explicit) = host_override {
+            let _ = self.relay_host(Some(explicit))?;
+        }
         let message_id = message.message_id.clone();
         self.acknowledge_notification_with_ack(message, || async move {
-            self.acknowledge_message(vec![message_id], None).await
+            self.acknowledge_message(vec![message_id], host_override)
+                .await
         })
         .await
     }
@@ -1142,6 +1197,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), MessageBoxError>>,
     {
+        let _guard = PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &message.message_id,
+            "acknowledge_notification",
+        )?;
         let body = match serde_json::from_str::<serde_json::Value>(&message.body) {
             Ok(body) => body,
             Err(_) => {
@@ -3491,5 +3551,131 @@ mod tests {
         );
         assert!(observed_wallet.internalize_observations().is_empty());
         assert!(!acknowledged.load(Ordering::SeqCst));
+    }
+
+    /// P0-6: `reject_payment_with` surfaces `PartialCompletion(RefundedButAckFailed)`
+    /// when ack fails after refund, and an in-process retry skips re-internalizing
+    /// and re-refunding so it never double-refunds.
+    #[tokio::test]
+    async fn reject_payment_partial_completion_and_in_process_retry_does_not_double_refund() {
+        use crate::error::PartialCompletionStage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wallet = ArcWallet::internalize_answering(true);
+        let payment = wallet.incoming_payment(5000).await;
+        let observed_wallet = wallet.clone();
+        let client = client_for(wallet);
+
+        let refund_calls = Arc::new(AtomicUsize::new(0));
+        let ack_calls = Arc::new(AtomicUsize::new(0));
+
+        // Attempt 1: refund succeeds, ack fails -> PartialCompletion(RefundedButAckFailed).
+        let (r1, a1) = (refund_calls.clone(), ack_calls.clone());
+        let err = client
+            .reject_payment_with(
+                &payment,
+                move |amount| async move {
+                    assert_eq!(amount, 4000);
+                    r1.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move || async move {
+                    a1.fetch_add(1, Ordering::SeqCst);
+                    Err(MessageBoxError::Http(503, "relay busy".to_string()))
+                },
+            )
+            .await
+            .expect_err("ack failure after refund must return PartialCompletion");
+        match err {
+            MessageBoxError::PartialCompletion(pc) => {
+                assert_eq!(pc.stage, PartialCompletionStage::RefundedButAckFailed);
+                assert_eq!(pc.identifier, payment.message_id);
+            }
+            other => panic!("expected PartialCompletion, got {other:?}"),
+        }
+        assert_eq!(refund_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observed_wallet.internalize_observations().len(), 1);
+
+        // Attempt 2: same client retries -> refund & internalize skipped, only ack runs!
+        let (r2, a2) = (refund_calls.clone(), ack_calls.clone());
+        client
+            .reject_payment_with(
+                &payment,
+                move |_| async move {
+                    r2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move || async move {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("retry completes ack without double-refund");
+        assert_eq!(
+            refund_calls.load(Ordering::SeqCst),
+            1,
+            "retry MUST NOT double-refund"
+        );
+        assert_eq!(observed_wallet.internalize_observations().len(), 1);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// P1-9: `acknowledge_notification` acquires `PaymentMutationGuard` to reject
+    /// concurrent duplicate calls for the same `message_id`, and
+    /// `acknowledge_notification_on_host` enforces pinned-host validation before
+    /// touching the wallet.
+    #[tokio::test]
+    async fn acknowledge_notification_guards_concurrent_mutation_and_honors_host_override() {
+        let wallet = ArcWallet::internalize_answering(true);
+        let sender_identity_key = wallet.identity_hex().await;
+        let observed_wallet = wallet.clone();
+        let client = crate::client::MessageBoxClient::new(
+            "https://pinned.example".to_string(),
+            wallet,
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_expected_relay_key(
+            "03aa00000000000000000000000000000000000000000000000000000000000001",
+        );
+
+        let message = notification_message(
+            "notif-guarded-1",
+            &sender_identity_key,
+            serde_json::json!({
+                "tx": [1, 2, 3],
+                "outputs": [notification_wallet_output(&sender_identity_key)],
+            }),
+        );
+
+        // Foreign host override on a pinned client is refused before wallet interaction.
+        let refused = client
+            .acknowledge_notification_on_host(&message, Some("https://foreign.example"))
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(refused, MessageBoxError::RelayHostRefused(_)),
+            "{refused:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
+
+        // Holding an active mutation guard blocks concurrent `acknowledge_notification`.
+        let _guard = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            &message.message_id,
+            "other_op",
+        )
+        .expect("acquire guard");
+        let concurrent = client
+            .acknowledge_notification_with_ack(&message, || async { Ok(()) })
+            .await
+            .expect_err("concurrent mutation must be rejected");
+        assert!(
+            matches!(concurrent, MessageBoxError::Validation(ref m) if m.contains("already in progress")),
+            "{concurrent:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
     }
 }

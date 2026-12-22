@@ -943,8 +943,12 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         }
 
         let recipient_refs: Vec<&str> = params.recipients.iter().map(|s| s.as_str()).collect();
-        let multi_quote = self
-            .get_message_box_quote_multi(&recipient_refs, &params.message_box, override_host)
+        let (multi_quote, host_by_recipient) = self
+            .get_message_box_quote_multi_with_hosts(
+                &recipient_refs,
+                &params.message_box,
+                override_host,
+            )
             .await?;
 
         let blocked: Vec<String> = multi_quote.blocked_recipients.clone();
@@ -965,23 +969,22 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         }
 
         if sendable.is_empty() {
-            let mut all_failed = failed;
-            let failed_set: HashSet<String> =
-                all_failed.iter().map(|f| f.recipient.clone()).collect();
-            for r in &params.recipients {
-                if !failed_set.contains(r) {
-                    all_failed.push(FailedRecipient {
-                        recipient: r.clone(),
-                        error: "blocked".to_string(),
-                    });
-                }
-            }
+            let description = if failed.is_empty() && blocked.len() == params.recipients.len() {
+                format!("All {} recipients are blocked.", params.recipients.len())
+            } else {
+                format!(
+                    "Sent to 0 of {} recipients ({} blocked, {} failed).",
+                    params.recipients.len(),
+                    blocked.len(),
+                    failed.len()
+                )
+            };
             return Ok(SendListResult {
                 status: "error".to_string(),
-                description: format!("All {} recipients are blocked.", params.recipients.len()),
+                description,
                 sent: vec![],
                 blocked,
-                failed: all_failed,
+                failed,
                 totals: multi_quote.totals,
             });
         }
@@ -1006,18 +1009,17 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             }
         }
 
-        // Group allowed recipients by target host while preserving order.
+        // Group allowed recipients by the EXACT host that was quoted for each
+        // recipient (preserving order, never re-resolving via overlay).
         let mut host_order: Vec<String> = Vec::new();
         let mut grouped: HashMap<String, Vec<&crate::types::RecipientQuote>> = HashMap::new();
         for rq in &sendable {
             let resolved_host = if let Some(h) = override_host {
                 self.relay_host(Some(h))?.to_string()
+            } else if let Some(quoted_host) = host_by_recipient.get(&rq.recipient) {
+                self.relay_host(Some(quoted_host))?.to_string()
             } else {
-                let candidate = self
-                    .resolve_host_for_recipient(&rq.recipient)
-                    .await
-                    .unwrap_or_else(|_| self.host().to_string());
-                self.relay_host(Some(&candidate))?.to_string()
+                self.host().to_string()
             };
             if !grouped.contains_key(&resolved_host) {
                 host_order.push(resolved_host.clone());
@@ -1110,6 +1112,19 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     let parsed = serde_json::from_slice::<SendMessageResponse>(&resp.body).ok();
                     if let Some(results) = parsed.and_then(|r| r.results) {
                         if !results.is_empty() {
+                            let returned_set: HashSet<String> = results
+                                .iter()
+                                .map(|r| r.recipient.trim().to_ascii_lowercase())
+                                .collect();
+                            for recipient in &recipients_vec {
+                                if !returned_set.contains(&recipient.trim().to_ascii_lowercase()) {
+                                    failed.push(FailedRecipient {
+                                        recipient: recipient.clone(),
+                                        error: "recipient omitted from relay batch response"
+                                            .to_string(),
+                                    });
+                                }
+                            }
                             sent.extend(results);
                             continue;
                         }
@@ -1875,9 +1890,12 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 /// live message before it stores it.
 const ACK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Acknowledges a batch of repeated acknowledged ids on `host`, once. Not found
-/// means the row is gone, or is not stored yet; the poll lists a stored row
-/// again and this runs again, so it is not retried.
+/// Acknowledges a batch of repeated acknowledged ids on `host`.
+///
+/// If the relay rejects a multi-ID batch with `400 ERR_INVALID_ACKNOWLEDGMENT`
+/// (e.g., because one ID was already deleted or not yet persisted), the batch
+/// is bisected iteratively so the single stale/missing ID cannot poison
+/// healthy sibling IDs in the same batch.
 pub(crate) async fn reacknowledge_batch_on_host(
     http: &RelayHttp,
     host: &str,
@@ -1886,16 +1904,26 @@ pub(crate) async fn reacknowledge_batch_on_host(
     if message_ids.is_empty() {
         return;
     }
-    match acknowledge_on_host_within(http, host, message_ids, std::time::Duration::ZERO).await {
-        Ok(()) => {}
-        Err(MessageBoxError::Relay(err))
-            if err.status == 400 && err.code == "ERR_INVALID_ACKNOWLEDGMENT" => {}
-        Err(e) => tracing::warn!(
-            count = message_ids.len(),
-            first_message_id = %message_ids[0],
-            error = %e,
-            "could not acknowledge repeated acknowledged message(s)"
-        ),
+    let mut stack: Vec<&[String]> = vec![message_ids];
+    while let Some(slice) = stack.pop() {
+        match acknowledge_on_host_within(http, host, slice, std::time::Duration::ZERO).await {
+            Ok(()) => {}
+            Err(MessageBoxError::Relay(err))
+                if err.status == 400 && err.code == "ERR_INVALID_ACKNOWLEDGMENT" =>
+            {
+                if slice.len() > 1 {
+                    let mid = slice.len() / 2;
+                    stack.push(&slice[mid..]);
+                    stack.push(&slice[..mid]);
+                }
+            }
+            Err(e) => tracing::warn!(
+                count = slice.len(),
+                first_message_id = %slice[0],
+                error = %e,
+                "could not acknowledge repeated acknowledged message(s)"
+            ),
+        }
     }
 }
 
@@ -3097,9 +3125,10 @@ mod tests {
         use crate::websocket::{lock_waiters, LiveSendAck, PendingAcks};
 
         let waiters = PendingAcks::default();
+        let room_id = format!("{RECIPIENT}-inbox");
         let pending = [
-            ("id-a", LiveSendAck::register(&waiters, "id-a")),
-            ("id-b", LiveSendAck::register(&waiters, "id-b")),
+            ("id-a", LiveSendAck::register(&waiters, "id-a", &room_id)),
+            ("id-b", LiveSendAck::register(&waiters, "id-b", &room_id)),
         ];
         lock_waiters(&waiters).route(
             "messageFailed",
@@ -4579,5 +4608,181 @@ mod tests {
             .expect_err("oversized body rejected");
         assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
         assert!(relay.sent().is_empty());
+    }
+
+    /// P1-1: `reacknowledge_batch_on_host` bisects batches when the relay returns
+    /// `400 ERR_INVALID_ACKNOWLEDGMENT`, isolating a single stale/unknown ID so
+    /// healthy sibling IDs are still acknowledged cleanly.
+    #[tokio::test]
+    async fn reacknowledge_batch_bisects_single_stale_id_without_poisoning_siblings() {
+        use crate::transport::{HttpTransport, RelayResponse};
+        use async_trait::async_trait;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct StaleRejectTransport {
+            acked: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl HttpTransport for StaleRejectTransport {
+            async fn fetch(
+                &self,
+                _url: &str,
+                _method: &str,
+                body: Option<Vec<u8>>,
+                _headers: Option<HashMap<String, String>>,
+            ) -> Result<RelayResponse, MessageBoxError> {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&body.unwrap_or_default()).expect("json body");
+                let ids: Vec<String> = parsed["messageIds"]
+                    .as_array()
+                    .expect("messageIds")
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if ids.iter().any(|id| id == "stale-id") {
+                    return Ok(RelayResponse {
+                        status: 400,
+                        headers: HashMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "status": "error",
+                            "code": "ERR_INVALID_ACKNOWLEDGMENT",
+                            "description": "unknown id"
+                        }))
+                        .unwrap(),
+                        server_identity_key: Some(
+                            crate::transport::scripted::RELAY_KEY.to_string(),
+                        ),
+                    });
+                }
+                self.acked.lock().unwrap().extend(ids);
+                Ok(RelayResponse {
+                    status: 200,
+                    headers: HashMap::new(),
+                    body: serde_json::to_vec(&json!({"status": "success"})).unwrap(),
+                    server_identity_key: Some(crate::transport::scripted::RELAY_KEY.to_string()),
+                })
+            }
+        }
+
+        let transport = Arc::new(StaleRejectTransport {
+            acked: Mutex::new(Vec::new()),
+        });
+        let client = crate::MessageBoxClient::new(
+            HOST.to_string(),
+            ArcWallet::new(),
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_transport(transport.clone());
+
+        let ids = vec![
+            "good-1".to_string(),
+            "stale-id".to_string(),
+            "good-2".to_string(),
+            "good-3".to_string(),
+        ];
+        super::reacknowledge_batch_on_host(&client.http, HOST, &ids).await;
+
+        let mut acked = transport.acked.lock().unwrap().clone();
+        acked.sort();
+        assert_eq!(acked, vec!["good-1", "good-2", "good-3"]);
+    }
+
+    /// P1-8: quote transport/status errors land in `failed` (never `blocked`),
+    /// `recipientFee < 0` lands in `blocked` (never duplicated in `failed`),
+    /// partial server `results` mark omitted recipients as `failed`, and
+    /// conflicting `x-bsv-auth-identity-key` values for the same host fail closed.
+    #[tokio::test]
+    async fn multi_recipient_quote_errors_omitted_results_and_conflicting_agent_keys() {
+        let r1 = ArcWallet::new().identity_hex().await;
+        let r2 = ArcWallet::new().identity_hex().await;
+        let agent_a = "02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let agent_b = "03dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        // 1. One recipient returns HTTP 500 on quote, the other is blocked (recipientFee: -1).
+        let relay1 = ScriptedTransport::new();
+        relay1.push(500, &[], json!({"status":"error","description":"boom"}));
+        relay1.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":-1}}),
+        );
+        let client1 = scripted_client(&relay1);
+        let res1 = client1
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "inbox".to_string(),
+                    body: "hi".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("structured result");
+        assert_eq!(res1.blocked, vec![r2.clone()]);
+        assert_eq!(res1.failed.len(), 1);
+        assert_eq!(res1.failed[0].recipient, r1);
+        assert!(res1.sent.is_empty());
+
+        // 2. Both recipients are sendable (0 fee), but server omits r2 from `results`.
+        let relay2 = ScriptedTransport::new();
+        relay2.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        relay2.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        relay2.push(
+            200,
+            &[],
+            json!({"status":"success","results":[{"recipient":r1,"messageId":"m-1"}]}),
+        );
+        let client2 = scripted_client(&relay2);
+        let res2 = client2
+            .send_message_to_recipients(
+                &crate::types::SendListParams {
+                    recipients: vec![r1.clone(), r2.clone()],
+                    message_box: "inbox".to_string(),
+                    body: "hi".to_string(),
+                    skip_encryption: Some(true),
+                },
+                Some(HOST),
+            )
+            .await
+            .expect("partial result");
+        assert_eq!(res2.sent.len(), 1);
+        assert_eq!(res2.sent[0].recipient, r1);
+        assert_eq!(res2.failed.len(), 1);
+        assert_eq!(res2.failed[0].recipient, r2);
+        assert_eq!(res2.status, "partial");
+
+        // 3. Conflicting `x-bsv-auth-identity-key` values for the same host fail closed.
+        let relay3 = ScriptedTransport::new();
+        relay3.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_a)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        relay3.push(
+            200,
+            &[("x-bsv-auth-identity-key", agent_b)],
+            json!({"quote":{"deliveryFee":0,"recipientFee":0}}),
+        );
+        let client3 = scripted_client(&relay3);
+        let err3 = client3
+            .get_message_box_quote_multi(&[r1.as_str(), r2.as_str()], "inbox", Some(HOST))
+            .await
+            .expect_err("conflicting agent keys for same host must fail");
+        assert!(
+            matches!(err3, MessageBoxError::RelayIdentityMismatch(_)),
+            "{err3:?}"
+        );
     }
 }

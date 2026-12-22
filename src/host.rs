@@ -112,10 +112,28 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Return the canonical host string for `url`, stripping trailing DNS root dots
+/// from domain hostnames while preserving IPv4 and bracketed IPv6 literals.
+/// Returns `None` if the URL has no host or only trailing dots (e.g. `https://.`).
+pub(crate) fn canonical_url_host(url: &Url) -> Option<String> {
+    match url.host()? {
+        Host::Domain(domain) => {
+            let trimmed = domain.trim_end_matches('.');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        }
+        Host::Ipv4(ip) => Some(ip.to_string()),
+        Host::Ipv6(ip) => Some(format!("[{ip}]")),
+    }
+}
+
 fn format_canonical_url(url: &Url) -> String {
     let mut out = format!("{}://", url.scheme());
-    if let Some(host) = url.host_str() {
-        out.push_str(host);
+    if let Some(host) = canonical_url_host(url) {
+        out.push_str(&host);
     }
     if let Some(port) = url.port() {
         out.push(':');
@@ -135,7 +153,8 @@ fn format_canonical_url(url: &Url) -> String {
 /// - `https:` scheme, or `http:` strictly on loopback hosts (`localhost`,
 ///   `*.localhost`, `127.0.0.0/8`, `::1`).
 /// - Must not contain userinfo (`user:pass@`), query string (`?...`), or fragment (`#...`).
-/// - Trailing slashes are stripped and default ports (`:443` / `:80`) omitted.
+/// - Trailing slashes and trailing DNS root dots are stripped and default ports
+///   (`:443` / `:80`) omitted.
 pub fn normalize_message_box_host(host: &str) -> Result<String, MessageBoxError> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -168,7 +187,7 @@ pub fn normalize_message_box_host(host: &str) -> Result<String, MessageBoxError>
             "MessageBox host URL must not contain query parameters or fragments".to_string(),
         ));
     }
-    if url.host().is_none() {
+    if canonical_url_host(&url).is_none() {
         return Err(MessageBoxError::Validation(
             "MessageBox host URL must include a hostname".to_string(),
         ));
@@ -356,5 +375,25 @@ mod tests {
                 "expected overlay host `{ssrf}` to be rejected"
             );
         }
+    }
+
+    /// P1-2: trailing dots on DNS hostnames canonicalize identically to the
+    /// non-trailing-dot form, and dot-only hosts are rejected.
+    #[test]
+    fn trailing_dot_hosts_canonicalize_and_dot_only_rejected() {
+        assert_eq!(
+            normalize_message_box_host("https://MessageBox.BSVBlockchain.org.:443/").unwrap(),
+            "https://messagebox.bsvblockchain.org"
+        );
+        assert_eq!(
+            normalize_message_box_host("https://relay.example../path/").unwrap(),
+            "https://relay.example/path"
+        );
+        assert_eq!(
+            normalize_overlay_message_box_host("https://messagebox.bsvblockchain.org./").unwrap(),
+            "https://messagebox.bsvblockchain.org"
+        );
+        assert!(normalize_message_box_host("https://./").is_err());
+        assert!(normalize_message_box_host("https://.../").is_err());
     }
 }

@@ -73,7 +73,7 @@ pub use adapter::RemittanceAdapter;
 pub use client::{AckState, MessageBoxClient, SubscriptionHandle};
 pub use delivery::DeliveryMode;
 pub use error::{
-    MessageBoxError, RateLimitedError, RelayError, RelayHostRefusedError,
-    RelayIdentityMismatchError,
+    MessageBoxError, PartialCompletionError, PartialCompletionStage, RateLimitedError, RelayError,
+    RelayHostRefusedError, RelayIdentityMismatchError,
 };
 pub use types::*;

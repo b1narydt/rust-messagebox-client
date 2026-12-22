@@ -131,6 +131,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     ) -> Result<PaymentRequestResult, MessageBoxError> {
         // A pinned client refuses another host before anything else.
         self.relay_host(host_override)?;
+        let recipient = recipient.trim().to_ascii_lowercase();
         if amount == 0 || amount > MAX_BSV_SATOSHIS {
             return Err(MessageBoxError::Validation(format!(
                 "Payment request amount must be between 1 and {MAX_BSV_SATOSHIS} satoshis"
@@ -150,7 +151,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         let sender_identity_key = self.get_identity_key().await?;
 
-        // Create HMAC proof: data = requestId + recipient (as UTF-8 bytes)
+        // Create HMAC proof: data = requestId + normalized recipient (as UTF-8 bytes)
         let proof_data = format!("{request_id}{recipient}");
         let hmac_result = self
             .wallet()
@@ -161,7 +162,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     key_id: request_id.clone(),
                     counterparty: Counterparty {
                         counterparty_type: CounterpartyType::Other,
-                        public_key: Some(PublicKey::from_string(recipient).map_err(|e| {
+                        public_key: Some(PublicKey::from_string(&recipient).map_err(|e| {
                             MessageBoxError::Auth(format!("invalid recipient key: {e}"))
                         })?),
                     },
@@ -197,7 +198,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
 
         match self
             .send_message(
-                recipient,
+                &recipient,
                 PAYMENT_REQUESTS_MESSAGEBOX,
                 &body,
                 false,
@@ -509,6 +510,16 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     /// 3. Sends a "paid" response to the requester's response inbox
     /// 4. Acknowledges the original request
     ///
+    /// If step 2 (payment) succeeds but step 3 (response) or step 4 (ack) fails,
+    /// returns [`MessageBoxError::PartialCompletion`] with stage
+    /// [`crate::error::PartialCompletionStage::PaidButResponseFailed`] or
+    /// [`crate::error::PartialCompletionStage::PaidButAckFailed`]. Retrying
+    /// within the same [`MessageBoxClient`] instance skips the already-completed
+    /// payment (and already-sent response) rather than double-paying.
+    /// Cross-restart idempotency is not persisted by this client; callers that
+    /// persist retry state across process restarts MUST record `message_id` on
+    /// `PartialCompletion` and only resume the failed post-payment step.
+    ///
     /// Matches TS `PeerPayClient.fulfillPaymentRequest()`.
     pub async fn fulfill_payment_request(
         &self,
@@ -521,49 +532,128 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // retry would pay again.
         self.relay_host(host_override)?;
         validate_optional_note(note)?;
+        let note_owned = note.map(str::to_string);
+        self.fulfill_payment_request_with(
+            request,
+            note_owned.as_deref(),
+            || async {
+                self.resolve_fresh_payment_request(request, host_override)
+                    .await
+            },
+            |sender, amount| async move {
+                self.send_payment_to_host(&sender, amount, host_override)
+                    .await
+                    .map(Some)
+            },
+            |sender, body| async move {
+                self.send_message(
+                    &sender,
+                    PAYMENT_REQUEST_RESPONSES_MESSAGEBOX,
+                    &body,
+                    false,
+                    false,
+                    None,
+                    host_override,
+                )
+                .await
+                .map(|_| ())
+            },
+            |message_id| async move {
+                self.acknowledge_message(vec![message_id], host_override)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn fulfill_payment_request_with<F, FFut, P, PFut, R, RFut, A, AFut>(
+        &self,
+        request: &IncomingPaymentRequest,
+        note: Option<&str>,
+        resolve_fresh: F,
+        send_payment: P,
+        send_response: R,
+        acknowledge: A,
+    ) -> Result<(), MessageBoxError>
+    where
+        F: FnOnce() -> FFut,
+        FFut: std::future::Future<Output = Result<IncomingPaymentRequest, MessageBoxError>>,
+        P: FnOnce(String, u64) -> PFut,
+        PFut: std::future::Future<Output = Result<Option<String>, MessageBoxError>>,
+        R: FnOnce(String, String) -> RFut,
+        RFut: std::future::Future<Output = Result<(), MessageBoxError>>,
+        A: FnOnce(String) -> AFut,
+        AFut: std::future::Future<Output = Result<(), MessageBoxError>>,
+    {
         let _guard = crate::peer_pay::PaymentMutationGuard::acquire(
             &self.active_payment_mutations,
             &request.message_id,
             "fulfill_payment_request",
         )?;
 
-        // Re-verify active, uncancelled, unexpired state from the relay before paying.
-        let fresh = self
-            .resolve_fresh_payment_request(request, host_override)
-            .await?;
+        let already_paid =
+            crate::client::lock_ids(&self.paid_payment_requests).contains(&request.message_id);
+        let already_responded = crate::client::lock_ids(&self.paid_payment_request_responses)
+            .contains(&request.message_id);
 
-        // Step 1: Send payment (honoring host_override — P1-9)
-        self.send_payment_to_host(&fresh.sender, fresh.amount, host_override)
-            .await?;
-
-        // Step 2: Send "paid" response
-        let mut response = PaymentRequestResponse {
-            request_id: fresh.request_id.clone(),
-            status: "paid".to_string(),
-            amount_paid: Some(fresh.amount),
-            note: None,
-            message_id: None,
-            sender: None,
+        // Step 1: If not already paid in-process, re-verify live inbox state and pay.
+        let (sender, request_id, amount, message_id, payment_message_id) = if already_paid {
+            (
+                request.sender.clone(),
+                request.request_id.clone(),
+                request.amount,
+                request.message_id.clone(),
+                None,
+            )
+        } else {
+            let fresh = resolve_fresh().await?;
+            let payment_msg_id = send_payment(fresh.sender.clone(), fresh.amount).await?;
+            crate::client::lock_ids(&self.paid_payment_requests).insert(fresh.message_id.clone());
+            (
+                fresh.sender,
+                fresh.request_id,
+                fresh.amount,
+                fresh.message_id,
+                payment_msg_id,
+            )
         };
-        if let Some(n) = note {
-            response.note = Some(n.to_string());
+
+        // Step 2: Send "paid" response (skipped on retry if already sent in-process).
+        if !already_responded {
+            let mut response = PaymentRequestResponse {
+                request_id,
+                status: "paid".to_string(),
+                amount_paid: Some(amount),
+                note: None,
+                message_id: None,
+                sender: None,
+            };
+            if let Some(n) = note {
+                response.note = Some(n.to_string());
+            }
+
+            let body = serde_json::to_string(&response)?;
+            if let Err(err) = send_response(sender, body).await {
+                return Err(MessageBoxError::partial_completion(
+                    crate::error::PartialCompletionStage::PaidButResponseFailed,
+                    message_id,
+                    payment_message_id,
+                    err.to_string(),
+                ));
+            }
+            crate::client::lock_ids(&self.paid_payment_request_responses)
+                .insert(message_id.clone());
         }
 
-        let body = serde_json::to_string(&response)?;
-        self.send_message(
-            &fresh.sender,
-            PAYMENT_REQUEST_RESPONSES_MESSAGEBOX,
-            &body,
-            false,
-            false,
-            None,
-            host_override,
-        )
-        .await?;
-
-        // Step 3: Acknowledge original request
-        self.acknowledge_message(vec![fresh.message_id], host_override)
-            .await?;
+        // Step 3: Acknowledge original request.
+        if let Err(err) = acknowledge(message_id.clone()).await {
+            return Err(MessageBoxError::partial_completion(
+                crate::error::PartialCompletionStage::PaidButAckFailed,
+                message_id,
+                payment_message_id,
+                err.to_string(),
+            ));
+        }
 
         Ok(())
     }
@@ -684,7 +774,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                         }))
                     {
                         tracing::error!(
-                            panic = ?payload,
+                            panic = crate::websocket::format_panic_payload(payload.as_ref()),
                             "live payment request callback panicked"
                         );
                     }
@@ -914,10 +1004,12 @@ async fn verify_payment_request_proof<W: WalletInterface>(
     if proof_bytes.len() != 32 {
         return false;
     }
-    let Ok(sender_pk) = PublicKey::from_string(sender) else {
+    let normalized_my_key = my_identity_key.trim().to_ascii_lowercase();
+    let normalized_sender = sender.trim().to_ascii_lowercase();
+    let Ok(sender_pk) = PublicKey::from_string(&normalized_sender) else {
         return false;
     };
-    let proof_data = format!("{request_id}{my_identity_key}");
+    let proof_data = format!("{request_id}{normalized_my_key}");
     matches!(
         wallet
             .verify_hmac(
@@ -1515,5 +1607,213 @@ mod tests {
         assert!(!is_valid_proof_hex("ab"));
         assert!(ct_bytes_eq(&[1, 2, 3], &[1, 2, 3]));
         assert!(!ct_bytes_eq(&[1, 2, 3], &[1, 2, 4]));
+    }
+
+    /// P1-4: `request_payment_inner` normalizes uppercase/whitespace-padded
+    /// `recipient` keys before computing the HMAC proof so the receiver verifies
+    /// the proof cleanly.
+    #[tokio::test]
+    async fn request_payment_normalizes_uppercase_padded_recipient_for_hmac_parity() {
+        let sender_key_priv = PrivateKey::from_random().expect("sender key");
+        let receiver_key_priv = PrivateKey::from_random().expect("receiver key");
+        let sender_key = sender_key_priv.to_public_key().to_der_hex();
+        let receiver_key = receiver_key_priv.to_public_key().to_der_hex();
+        let sender_wallet = Arc::new(ProtoWallet::new(sender_key_priv));
+        let receiver_wallet = Arc::new(ProtoWallet::new(receiver_key_priv));
+        let padded_upper = format!("  {}  ", receiver_key.to_ascii_uppercase());
+
+        let relay = crate::transport::scripted::ScriptedTransport::new();
+        relay.push(
+            200,
+            &[],
+            serde_json::json!({
+                "status": "success",
+                "message": "sent",
+                "results": [{"recipient": receiver_key, "messageId": "req-msg-1"}]
+            }),
+        );
+        let client = MessageBoxClient::new(
+            "https://relay.example".to_string(),
+            sender_wallet,
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_transport(relay.clone());
+
+        let future_ms = current_time_ms() + 60_000;
+        let res = client
+            .request_payment_to_host(
+                &padded_upper,
+                2500,
+                "invoice",
+                future_ms,
+                "https://relay.example",
+            )
+            .await
+            .expect("request_payment_to_host");
+
+        let sent = relay.sent();
+        assert_eq!(sent.len(), 1);
+        let wire_body = sent[0]
+            .body
+            .as_ref()
+            .expect("request body")
+            .get("message")
+            .and_then(|m| m.get("body"))
+            .and_then(|b| b.as_str())
+            .expect("message body string");
+        let decrypted_body =
+            crate::encryption::decrypt_body(&receiver_wallet, wire_body, &sender_key, None)
+                .await
+                .expect("decrypt payment request body");
+        let parsed: PaymentRequestMessage =
+            serde_json::from_str(&decrypted_body).expect("parse msg");
+        assert_eq!(parsed.request_id, res.request_id);
+        assert_eq!(parsed.request_proof, res.request_proof);
+
+        assert!(
+            verify_payment_request_proof(
+                &receiver_wallet,
+                None,
+                &receiver_key,
+                &sender_key,
+                &parsed.request_id,
+                &parsed.request_proof,
+            )
+            .await,
+            "receiver must verify HMAC proof created from uppercase/padded recipient"
+        );
+    }
+
+    /// P0-6: `fulfill_payment_request` surfaces `PartialCompletion` when response
+    /// or ack fails after payment, and in-process retries skip already-completed
+    /// steps instead of double-paying.
+    #[tokio::test]
+    async fn fulfill_payment_request_partial_completion_and_in_process_retry_idempotency() {
+        use crate::error::PartialCompletionStage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sender_priv = PrivateKey::from_random().expect("key");
+        let sender_key = sender_priv.to_public_key().to_der_hex();
+        let wallet = Arc::new(ProtoWallet::new(sender_priv));
+        let client = MessageBoxClient::new(
+            "https://relay.example".to_string(),
+            wallet,
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        );
+
+        let request = IncomingPaymentRequest {
+            message_id: "req-msg-42".to_string(),
+            sender: sender_key,
+            request_id: "req-42".to_string(),
+            amount: 5000,
+            description: "coffee".to_string(),
+            expires_at: current_time_ms() + 60_000,
+        };
+
+        let pay_calls = Arc::new(AtomicUsize::new(0));
+        let resp_calls = Arc::new(AtomicUsize::new(0));
+        let ack_calls = Arc::new(AtomicUsize::new(0));
+
+        // Attempt 1: payment succeeds, "paid" response fails -> PaidButResponseFailed.
+        let (p1, r1, a1) = (pay_calls.clone(), resp_calls.clone(), ack_calls.clone());
+        let req1 = request.clone();
+        let err1 = client
+            .fulfill_payment_request_with(
+                &request,
+                Some("thanks"),
+                move || async move { Ok(req1) },
+                move |_, _| async move {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some("pay-msg-99".to_string()))
+                },
+                move |_, _| async move {
+                    r1.fetch_add(1, Ordering::SeqCst);
+                    Err(MessageBoxError::Http(503, "unavailable".to_string()))
+                },
+                move |_| async move {
+                    a1.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("attempt 1 must return PartialCompletion");
+        match err1 {
+            MessageBoxError::PartialCompletion(pc) => {
+                assert_eq!(pc.stage, PartialCompletionStage::PaidButResponseFailed);
+                assert_eq!(pc.identifier, "req-msg-42");
+                assert_eq!(pc.payment_message_id.as_deref(), Some("pay-msg-99"));
+            }
+            other => panic!("expected PartialCompletion, got {other:?}"),
+        }
+        assert_eq!(pay_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(resp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 0);
+
+        // Attempt 2: payment MUST be skipped, response succeeds, ack fails -> PaidButAckFailed.
+        let (p2, r2, a2) = (pay_calls.clone(), resp_calls.clone(), ack_calls.clone());
+        let req2 = request.clone();
+        let err2 = client
+            .fulfill_payment_request_with(
+                &request,
+                Some("thanks"),
+                move || async move { Ok(req2) },
+                move |_, _| async move {
+                    p2.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some("pay-msg-duplicate".to_string()))
+                },
+                move |_, _| async move {
+                    r2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |_| async move {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                    Err(MessageBoxError::Http(502, "bad gateway".to_string()))
+                },
+            )
+            .await
+            .expect_err("attempt 2 must return PartialCompletion");
+        match err2 {
+            MessageBoxError::PartialCompletion(pc) => {
+                assert_eq!(pc.stage, PartialCompletionStage::PaidButAckFailed);
+                assert_eq!(pc.identifier, "req-msg-42");
+            }
+            other => panic!("expected PartialCompletion, got {other:?}"),
+        }
+        assert_eq!(
+            pay_calls.load(Ordering::SeqCst),
+            1,
+            "retry MUST NOT double-pay"
+        );
+        assert_eq!(resp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 1);
+
+        // Attempt 3: payment AND response MUST be skipped, ack succeeds -> Ok(()).
+        let (p3, r3, a3) = (pay_calls.clone(), resp_calls.clone(), ack_calls.clone());
+        let req3 = request.clone();
+        client
+            .fulfill_payment_request_with(
+                &request,
+                Some("thanks"),
+                move || async move { Ok(req3) },
+                move |_, _| async move {
+                    p3.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                },
+                move |_, _| async move {
+                    r3.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |_| async move {
+                    a3.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("attempt 3 completes ack");
+        assert_eq!(pay_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(resp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -44,7 +44,7 @@ use crate::types::{AuthenticatedPeerMessage, ServerPeerMessage, SocketOptions, W
 const MAX_CONCURRENT_ROOM_JOINS: usize = 16;
 
 /// Bounded capacity for inbound room delivery events (`sendMessage-*`).
-const ROOM_EVENT_QUEUE_CAPACITY: usize = 64;
+const ROOM_EVENT_QUEUE_CAPACITY: usize = 128;
 
 /// Bounded capacity for inbound control/ack events (`sendMessageAck-*`,
 /// `messageFailed`, `joinFailed`, `joinedRoom`, and close drain).

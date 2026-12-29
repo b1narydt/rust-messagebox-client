@@ -472,6 +472,8 @@ fn test_payment_token_camel_case_wire_format() {
         transaction: vec![1u8, 2, 3],
         amount: 1500,
         output_index: None,
+        note: None,
+        paymail: None,
     };
 
     let json = serde_json::to_string(&token).unwrap();
@@ -516,6 +518,8 @@ fn test_payment_token_camel_case_wire_format() {
         transaction: vec![0xab],
         amount: 100,
         output_index: None,
+        note: None,
+        paymail: None,
     };
     let json2 = serde_json::to_string(&token_no_payee).unwrap();
     assert!(!json2.contains("payee"), "payee absent when None");
@@ -535,6 +539,8 @@ fn test_incoming_payment_from_payment_token() {
         transaction: vec![0xde, 0xad, 0xbe, 0xef],
         amount: 2500,
         output_index: None,
+        note: None,
+        paymail: None,
     };
 
     let incoming = IncomingPayment {
@@ -569,6 +575,8 @@ fn test_payment_token_round_trip_serialization() {
         transaction: vec![0x01, 0x02, 0x03, 0xff, 0xfe],
         amount: 9999,
         output_index: Some(2),
+        note: None,
+        paymail: None,
     };
 
     let json = serde_json::to_string(&original).unwrap();
@@ -659,6 +667,8 @@ fn test_safe_parse_valid_payment_body() {
         transaction: vec![0x01, 0x02],
         amount: 500,
         output_index: None,
+        note: None,
+        paymail: None,
     };
     let json = serde_json::to_string(&token).unwrap();
 

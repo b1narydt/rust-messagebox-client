@@ -622,6 +622,8 @@ fn parity_03_payment_token_json_shape() {
         transaction: vec![0xde, 0xad, 0xbe, 0xef, 0x01],
         amount: 2500,
         output_index: Some(1),
+        note: None,
+        paymail: None,
     };
 
     let json = serde_json::to_value(&token).expect("PaymentToken must serialize to JSON");
@@ -700,6 +702,8 @@ fn parity_03_payment_token_json_shape() {
         transaction: vec![0x01, 0x02],
         amount: 100,
         output_index: None,
+        note: None,
+        paymail: None,
     };
 
     let json_none = serde_json::to_value(&token_none).expect("must serialize");

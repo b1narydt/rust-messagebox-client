@@ -1,22 +1,123 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bsv::auth::utils::create_nonce;
 use bsv::primitives::public_key::PublicKey;
-use bsv::primitives::utils::from_hex;
 use bsv::remittance::types::PeerMessage;
 use bsv::script::templates::{ScriptTemplateLock, P2PKH};
+use bsv::transaction::beef::Beef;
+use bsv::transaction::Transaction;
 use bsv::wallet::interfaces::{
-    CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
+    BasketInsertion, CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
     InternalizeActionArgs, InternalizeOutput, Payment, SignActionArgs, WalletInterface,
 };
 use bsv::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol};
+use serde::Deserialize;
 
 use crate::client::MessageBoxClient;
 use crate::error::MessageBoxError;
-use crate::types::{IncomingPayment, PaymentCustomInstructions, PaymentToken};
+use crate::transport::is_valid_compressed_pubkey_hex;
+use crate::types::{IncomingPayment, ListMessagesOptions, PaymentCustomInstructions, PaymentToken};
 
-/// Notification delivery-payment wire shape used by current TS MessageBox clients.
-/// Kept local so the polling/list parser in `http_ops` can evolve independently.
+/// Maximum valid BSV supply in satoshis (21 million BSV).
+pub(crate) const MAX_BSV_SATOSHIS: u64 = 2_100_000_000_000_000;
+/// Maximum accepted raw byte size of an embedded delivery / notification
+/// payment BEEF transaction (32 MiB, matching TS `MessageBoxClient.ts`
+/// `MAX_PAYMENT_BEEF_BYTES`). Distinct from the 64 MiB PeerPay token limit
+/// (`crate::types::MAX_PAYMENT_TRANSACTION_BYTES`).
+pub(crate) const MAX_PAYMENT_TX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PAYMENT_OUTPUTS: usize = 101;
+pub(crate) const MAX_PAYMENT_DESCRIPTION_BYTES: usize = 50;
+/// Send-side derivation nonces are 32 bytes, whose padded base64 form is 44 bytes.
+pub(crate) const MAX_DERIVATION_BYTES: usize = 32;
+pub(crate) const MAX_DERIVATION_BASE64_BYTES: usize = 44;
+pub(crate) const MAX_BASKET_FIELD_BYTES: usize = 300;
+pub(crate) const MAX_BASKET_TAGS: usize = 16;
+pub(crate) const MAX_CUSTOM_INSTRUCTIONS_BYTES: usize = 1000;
+
+/// Decode a BSV transaction directly from raw BEEF / Atomic BEEF bytes without
+/// intermediate hex encoding.
+pub(crate) fn parse_beef_transaction(bytes: &[u8]) -> Result<Transaction, MessageBoxError> {
+    if bytes.is_empty() {
+        return Err(MessageBoxError::Validation(
+            "BEEF transaction bytes must not be empty".to_string(),
+        ));
+    }
+    Beef::from_binary_strict(bytes)
+        .and_then(Beef::into_transaction)
+        .map_err(|e| MessageBoxError::Validation(format!("invalid BEEF transaction: {e}")))
+}
+
+/// Validate a canonical padded Base64 BRC-29 derivation field (`derivationPrefix`
+/// or `derivationSuffix`) and return its decoded raw bytes.
+pub(crate) fn decode_derivation_field(value: &str, name: &str) -> Result<Vec<u8>, MessageBoxError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(MessageBoxError::Validation(format!(
+            "{name} must not be empty"
+        )));
+    }
+    if trimmed != value
+        || trimmed.len() > MAX_DERIVATION_BASE64_BYTES
+        || !trimmed.len().is_multiple_of(4)
+    {
+        return Err(MessageBoxError::Validation(format!(
+            "invalid {name} base64: must be canonical padded Base64 (<= {MAX_DERIVATION_BASE64_BYTES} bytes)"
+        )));
+    }
+    let decoded = STANDARD
+        .decode(trimmed)
+        .map_err(|e| MessageBoxError::Validation(format!("invalid {name} base64: {e}")))?;
+    if decoded.is_empty() || decoded.len() > MAX_DERIVATION_BYTES {
+        return Err(MessageBoxError::Validation(format!(
+            "decoded {name} must be 1..={MAX_DERIVATION_BYTES} bytes"
+        )));
+    }
+    Ok(decoded)
+}
+
+/// RAII guard preventing concurrent in-flight payment mutations (`accept_payment`,
+/// `reject_payment`, `fulfill_payment_request`, `decline_payment_request`) for the
+/// same message ID.
+pub(crate) struct PaymentMutationGuard {
+    active: Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl PaymentMutationGuard {
+    pub(crate) fn acquire(
+        active: &Arc<std::sync::Mutex<HashSet<String>>>,
+        message_id: &str,
+        operation: &str,
+    ) -> Result<Self, MessageBoxError> {
+        let key = message_id.to_string();
+        let inserted = active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if !inserted {
+            return Err(MessageBoxError::Validation(format!(
+                "Payment mutation ({operation}) already in progress for message {message_id}."
+            )));
+        }
+        Ok(Self {
+            active: Arc::clone(active),
+            key,
+        })
+    }
+}
+
+impl Drop for PaymentMutationGuard {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
+        crate::client::shrink_set_if_oversized(&mut active);
+    }
+}
+
+/// Notification / delivery-payment wire shape shared across `peer_pay` and `http_ops`.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NotificationPayment {
@@ -32,6 +133,7 @@ struct NotificationPaymentOutput {
     #[serde(default, deserialize_with = "deserialize_notification_output_protocol")]
     protocol: NotificationOutputProtocol,
     payment_remittance: Option<NotificationPaymentRemittance>,
+    insertion_remittance: Option<NotificationInsertionRemittance>,
 }
 
 #[derive(Default)]
@@ -43,18 +145,27 @@ enum NotificationOutputProtocol {
 }
 
 impl NotificationOutputProtocol {
-    fn is_wallet_payment_compatible(&self) -> bool {
+    fn is_supported(&self, allow_omitted: bool) -> bool {
         match self {
-            Self::Missing => true,
-            Self::Value(protocol) => protocol == "wallet payment",
+            Self::Missing => allow_omitted,
+            Self::Value(protocol) => protocol == "wallet payment" || protocol == "basket insertion",
             Self::ExplicitNull => false,
         }
     }
 
-    fn unsupported_label(&self) -> Option<&str> {
+    fn is_basket_insertion(&self) -> bool {
+        matches!(self, Self::Value(protocol) if protocol == "basket insertion")
+    }
+
+    fn unsupported_label(&self, allow_omitted: bool) -> Option<&str> {
         match self {
             Self::ExplicitNull => Some("null"),
-            Self::Value(protocol) if protocol != "wallet payment" => Some(protocol),
+            Self::Missing if !allow_omitted => Some("<missing>"),
+            Self::Value(protocol)
+                if protocol != "wallet payment" && protocol != "basket insertion" =>
+            {
+                Some(protocol)
+            }
             Self::Missing | Self::Value(_) => None,
         }
     }
@@ -81,21 +192,473 @@ struct NotificationPaymentRemittance {
     sender_identity_key: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationInsertionRemittance {
+    basket: Option<String>,
+    custom_instructions: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+fn normalize_notification_basket_field(
+    value: String,
+    field: &str,
+) -> Result<String, MessageBoxError> {
+    let normalized = value.trim().to_lowercase();
+    if normalized.is_empty() || normalized.len() > MAX_BASKET_FIELD_BYTES {
+        return Err(MessageBoxError::Validation(format!(
+            "notification insertionRemittance.{field} must be nonempty and at most {MAX_BASKET_FIELD_BYTES} bytes"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Shared strict parser and validator for embedded delivery / notification
+/// payments (used by both [`MessageBoxClient::acknowledge_notification`] and
+/// `http_ops` message listing).
+///
+/// Borrows `payment_value` directly via `Deserialize::deserialize` (zero
+/// `serde_json::Value` cloning!).
+///
+/// - When `allow_skipped_only_unsupported` is `true` (notification path),
+///   missing `tx`/`outputs` or an outputs array containing *only* unsupported
+///   protocols returns `Ok(None)`.
+/// - When `allow_skipped_only_unsupported` is `false` (listed message path),
+///   every payment must contain at least one valid supported output or return
+///   `Err(MessageBoxError::Validation)`.
+pub(crate) fn parse_and_validate_internalize_payment(
+    payment_value: &serde_json::Value,
+    allow_omitted_protocol: bool,
+    allow_skipped_only_unsupported: bool,
+    label: &str,
+) -> Result<Option<InternalizeActionArgs>, MessageBoxError> {
+    let payment = NotificationPayment::deserialize(payment_value)?;
+
+    let (Some(tx), Some(outputs)) = (payment.tx, payment.outputs) else {
+        return if allow_skipped_only_unsupported {
+            Ok(None)
+        } else {
+            Err(MessageBoxError::Validation(
+                "payment is missing tx or outputs".into(),
+            ))
+        };
+    };
+    if tx.is_empty() {
+        return Err(MessageBoxError::Validation(
+            "notification payment transaction is empty".into(),
+        ));
+    }
+    if tx.len() > MAX_PAYMENT_TX_BYTES {
+        return Err(MessageBoxError::Validation(
+            "notification payment transaction exceeds 32 MiB".into(),
+        ));
+    }
+    if outputs.len() > MAX_PAYMENT_OUTPUTS {
+        return Err(MessageBoxError::Validation(format!(
+            "notification payment exceeds {MAX_PAYMENT_OUTPUTS} outputs"
+        )));
+    }
+    let description = match payment.description {
+        Some(description) => {
+            let has_control = description.chars().any(
+                |character| matches!(character, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'),
+            );
+            if description.is_empty()
+                || description.trim() != description
+                || description.len() > MAX_PAYMENT_DESCRIPTION_BYTES
+                || has_control
+            {
+                return Err(MessageBoxError::Validation(format!(
+                    "notification payment description must be nonempty, already trimmed, at most {MAX_PAYMENT_DESCRIPTION_BYTES} UTF-8 bytes, and contain no C0/C1 controls"
+                )));
+            }
+            description
+        }
+        None => "MessageBox recipient payment".to_string(),
+    };
+
+    let has_supported_output = outputs
+        .iter()
+        .any(|output| output.protocol.is_supported(allow_omitted_protocol));
+    if has_supported_output || !allow_skipped_only_unsupported {
+        if let Some(protocol) = outputs
+            .iter()
+            .find_map(|output| output.protocol.unsupported_label(allow_omitted_protocol))
+        {
+            return Err(MessageBoxError::Validation(format!(
+                "notification payment mixes supported outputs with unsupported protocol `{protocol}`"
+            )));
+        }
+    }
+
+    let mut internalize_outputs = Vec::with_capacity(outputs.len());
+    let mut seen_output_indices = HashSet::with_capacity(outputs.len());
+
+    for o in outputs {
+        if !o.protocol.is_supported(allow_omitted_protocol) {
+            continue;
+        }
+        let output_index = o.output_index.ok_or_else(|| {
+            MessageBoxError::Validation("notification payment output is missing outputIndex".into())
+        })?;
+        if !seen_output_indices.insert(output_index) {
+            return Err(MessageBoxError::Validation(format!(
+                "notification payment contains duplicate outputIndex {output_index}"
+            )));
+        }
+
+        if o.protocol.is_basket_insertion() {
+            if o.payment_remittance.is_some() {
+                return Err(MessageBoxError::Validation(
+                    "notification basket-insertion output must not contain paymentRemittance"
+                        .into(),
+                ));
+            }
+            let insertion = o.insertion_remittance.ok_or_else(|| {
+                MessageBoxError::Validation(
+                    "notification basket-insertion output is missing insertionRemittance".into(),
+                )
+            })?;
+            let basket = normalize_notification_basket_field(
+                insertion.basket.ok_or_else(|| {
+                    MessageBoxError::Validation(
+                        "notification insertionRemittance is missing basket".into(),
+                    )
+                })?,
+                "basket",
+            )?;
+            if insertion
+                .custom_instructions
+                .as_ref()
+                .is_some_and(|v| v.len() > MAX_CUSTOM_INSTRUCTIONS_BYTES)
+            {
+                return Err(MessageBoxError::Validation(format!(
+                    "notification insertionRemittance.customInstructions exceeds {MAX_CUSTOM_INSTRUCTIONS_BYTES} bytes"
+                )));
+            }
+            let raw_tags = insertion.tags.unwrap_or_default();
+            if raw_tags.len() > MAX_BASKET_TAGS {
+                return Err(MessageBoxError::Validation(format!(
+                    "notification insertionRemittance.tags exceeds {MAX_BASKET_TAGS} entries"
+                )));
+            }
+            let mut tags = Vec::with_capacity(raw_tags.len());
+            for tag in raw_tags {
+                tags.push(normalize_notification_basket_field(tag, "tags")?);
+            }
+            internalize_outputs.push(InternalizeOutput::BasketInsertion {
+                output_index,
+                insertion: BasketInsertion {
+                    basket,
+                    custom_instructions: insertion.custom_instructions,
+                    tags,
+                },
+            });
+            continue;
+        }
+
+        if o.insertion_remittance.is_some() {
+            return Err(MessageBoxError::Validation(
+                "notification wallet-payment output must not contain insertionRemittance".into(),
+            ));
+        }
+        let remittance = o.payment_remittance.ok_or_else(|| {
+            MessageBoxError::Validation(
+                "notification wallet-payment output is missing paymentRemittance".into(),
+            )
+        })?;
+        let raw_prefix = remittance.derivation_prefix.ok_or_else(|| {
+            MessageBoxError::Validation(
+                "notification paymentRemittance is missing derivationPrefix".into(),
+            )
+        })?;
+        let raw_suffix = remittance.derivation_suffix.ok_or_else(|| {
+            MessageBoxError::Validation(
+                "notification paymentRemittance is missing derivationSuffix".into(),
+            )
+        })?;
+        let derivation_prefix =
+            decode_derivation_field(&raw_prefix, "notification derivationPrefix")?;
+        let derivation_suffix =
+            decode_derivation_field(&raw_suffix, "notification derivationSuffix")?;
+
+        let sender_identity_key = remittance.sender_identity_key.as_deref().ok_or_else(|| {
+            MessageBoxError::Validation(
+                "notification paymentRemittance is missing senderIdentityKey".into(),
+            )
+        })?;
+        if sender_identity_key.len() != 66
+            || (!sender_identity_key.starts_with("02") && !sender_identity_key.starts_with("03"))
+            || !sender_identity_key
+                .as_bytes()
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+        {
+            return Err(MessageBoxError::Validation(
+                "notification senderIdentityKey must be exactly 66 ASCII hex characters with prefix 02 or 03".into(),
+            ));
+        }
+        let sender_pk = PublicKey::from_string(sender_identity_key).map_err(|e| {
+            MessageBoxError::Validation(format!(
+                "invalid notification senderIdentityKey point: {e}"
+            ))
+        })?;
+        internalize_outputs.push(InternalizeOutput::WalletPayment {
+            output_index,
+            payment: Payment {
+                derivation_prefix,
+                derivation_suffix,
+                sender_identity_key: sender_pk,
+            },
+        });
+    }
+
+    if internalize_outputs.is_empty() {
+        return if allow_skipped_only_unsupported {
+            Ok(None)
+        } else {
+            Err(MessageBoxError::Validation(
+                "payment contains no supported outputs".into(),
+            ))
+        };
+    }
+
+    Ok(Some(InternalizeActionArgs {
+        tx,
+        description,
+        labels: Some(vec![label.to_string()]),
+        seek_permission: BooleanDefaultTrue(Some(false)),
+        outputs: internalize_outputs,
+    }))
+}
+
+fn is_structurally_valid_incoming_payment(
+    token: &PaymentToken,
+    sender: &str,
+    my_identity_key: Option<&str>,
+) -> bool {
+    if token.amount == 0 || token.amount > MAX_BSV_SATOSHIS {
+        return false;
+    }
+    if !is_valid_compressed_pubkey_hex(sender) {
+        return false;
+    }
+    if decode_derivation_field(
+        &token.custom_instructions.derivation_prefix,
+        "derivationPrefix",
+    )
+    .is_err()
+        || decode_derivation_field(
+            &token.custom_instructions.derivation_suffix,
+            "derivationSuffix",
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if let (Some(payee), Some(me)) = (token.custom_instructions.payee.as_deref(), my_identity_key) {
+        if !payee.eq_ignore_ascii_case(me) {
+            return false;
+        }
+    }
+    true
+}
+
 impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
+    /// Cryptographically verify an incoming PeerPay payment against its BEEF
+    /// transaction and our wallet's BRC-29 derived P2PKH locking script.
+    ///
+    /// Returns the **verified on-chain output satoshis** on success, failing
+    /// closed if:
+    /// - `token.amount` is 0 or exceeds `MAX_BSV_SATOSHIS`
+    /// - `sender` is not a valid compressed secp256k1 identity key
+    /// - `derivation_prefix` / `derivation_suffix` are not canonical padded Base64
+    /// - `custom_instructions.payee` (when present) does not match our wallet identity
+    /// - `token.transaction` is not valid Atomic BEEF / BEEF
+    /// - `output_index` is out of bounds
+    /// - `output.satoshis` is missing, zero, or does not equal `token.amount`
+    /// - `output.locking_script` does not match the BRC-29 P2PKH script derived
+    ///   for `(sender, derivation_prefix, derivation_suffix)` with `for_self = true`
+    pub(crate) async fn verify_incoming_payment_tx(
+        &self,
+        payment: &IncomingPayment,
+    ) -> Result<u64, MessageBoxError> {
+        if payment.token.amount == 0 || payment.token.amount > MAX_BSV_SATOSHIS {
+            return Err(MessageBoxError::Validation(format!(
+                "incoming payment amount {} is out of valid range 1..={MAX_BSV_SATOSHIS}",
+                payment.token.amount
+            )));
+        }
+        if !is_valid_compressed_pubkey_hex(&payment.sender) {
+            return Err(MessageBoxError::Validation(
+                "incoming payment sender must be a canonical 66-char compressed public key"
+                    .to_string(),
+            ));
+        }
+        let sender_pk = PublicKey::from_string(&payment.sender)
+            .map_err(|e| MessageBoxError::Validation(format!("invalid sender key: {e}")))?;
+
+        decode_derivation_field(
+            &payment.token.custom_instructions.derivation_prefix,
+            "derivationPrefix",
+        )?;
+        decode_derivation_field(
+            &payment.token.custom_instructions.derivation_suffix,
+            "derivationSuffix",
+        )?;
+
+        if let Some(payee) = payment.token.custom_instructions.payee.as_deref() {
+            let my_key = self.get_identity_key().await?;
+            if !payee.eq_ignore_ascii_case(&my_key) {
+                return Err(MessageBoxError::Validation(
+                    "incoming payment payee does not match this wallet's identity key".to_string(),
+                ));
+            }
+        }
+
+        let tx = parse_beef_transaction(&payment.token.transaction)?;
+        let output_index = payment.token.output_index.unwrap_or(0) as usize;
+        let output = tx.outputs.get(output_index).ok_or_else(|| {
+            MessageBoxError::Validation(format!(
+                "incoming payment outputIndex {output_index} out of bounds (tx has {} outputs)",
+                tx.outputs.len()
+            ))
+        })?;
+        let actual_sats = output.satoshis.ok_or_else(|| {
+            MessageBoxError::Validation("incoming payment output has no satoshi amount".to_string())
+        })?;
+        if actual_sats == 0 || actual_sats > MAX_BSV_SATOSHIS {
+            return Err(MessageBoxError::Validation(format!(
+                "incoming payment output satoshis {actual_sats} out of valid range"
+            )));
+        }
+        if actual_sats != payment.token.amount {
+            return Err(MessageBoxError::Validation(format!(
+                "incoming payment amount mismatch: token claims {} sats, transaction output {output_index} carries {actual_sats} sats",
+                payment.token.amount
+            )));
+        }
+
+        let derived = self
+            .wallet()
+            .get_public_key(
+                GetPublicKeyArgs {
+                    identity_key: false,
+                    protocol_id: Some(Protocol {
+                        security_level: 2,
+                        protocol: "3241645161d8".to_string(),
+                    }),
+                    key_id: Some(format!(
+                        "{} {}",
+                        payment.token.custom_instructions.derivation_prefix,
+                        payment.token.custom_instructions.derivation_suffix
+                    )),
+                    counterparty: Some(Counterparty {
+                        counterparty_type: CounterpartyType::Other,
+                        public_key: Some(sender_pk),
+                    }),
+                    privileged: false,
+                    privileged_reason: None,
+                    for_self: Some(true),
+                    seek_permission: None,
+                },
+                self.originator(),
+            )
+            .await
+            .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
+
+        let hash_vec = derived.public_key.to_hash();
+        let hash: [u8; 20] = hash_vec.try_into().map_err(|_| {
+            MessageBoxError::Validation("derived BRC-29 public key hash was not 20 bytes".into())
+        })?;
+        let expected_lock = P2PKH::from_public_key_hash(hash)
+            .lock()
+            .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock error: {e}")))?
+            .to_binary();
+        let actual_lock = output.locking_script.to_binary();
+        if actual_lock != expected_lock {
+            return Err(MessageBoxError::Validation(
+                "incoming payment locking script does not match BRC-29 derived key for this wallet"
+                    .to_string(),
+            ));
+        }
+
+        Ok(actual_sats)
+    }
+
+    /// Re-fetch an incoming payment from `payment_inbox` by `message_id` before
+    /// accepting or rejecting, preventing stale/replayed/forged caller structs.
+    async fn resolve_fresh_incoming_payment(
+        &self,
+        payment: &IncomingPayment,
+        host_override: Option<&str>,
+    ) -> Result<IncomingPayment, MessageBoxError> {
+        if payment.message_id.trim().is_empty() {
+            return Err(MessageBoxError::Validation(
+                "incoming payment message_id must not be empty".to_string(),
+            ));
+        }
+        let options = ListMessagesOptions {
+            limit: Some(1),
+            page_size: Some(1),
+            max_pages: Some(1),
+            message_id: Some(payment.message_id.clone()),
+            ..Default::default()
+        };
+        let messages = self
+            .list_messages_with_options("payment_inbox", false, &options, host_override)
+            .await?;
+        let msg = messages
+            .into_iter()
+            .find(|m| m.message_id == payment.message_id)
+            .ok_or_else(|| {
+                MessageBoxError::Validation(format!(
+                    "incoming payment {} is no longer present in payment_inbox",
+                    payment.message_id
+                ))
+            })?;
+        if !msg.sender.eq_ignore_ascii_case(&payment.sender) {
+            return Err(MessageBoxError::Validation(
+                "incoming payment sender does not match authenticated inbox record".to_string(),
+            ));
+        }
+        let token: PaymentToken = serde_json::from_str(&msg.body).map_err(|e| {
+            MessageBoxError::Validation(format!(
+                "incoming payment {} body is not a valid PaymentToken: {e}",
+                payment.message_id
+            ))
+        })?;
+        Ok(IncomingPayment {
+            token,
+            sender: msg.sender,
+            message_id: msg.message_id,
+        })
+    }
+
     /// Create a PeerPay payment token for `recipient` worth `amount` satoshis.
     ///
     /// Steps:
-    /// 1. Generate two nonces (prefix, suffix) via `create_nonce`.
-    /// 2. Derive a P2PKH locking key via `get_public_key` with protocol `[2, "3241645161d8"]`.
-    /// 3. Build a P2PKH locking script from the derived key hash.
-    /// 4. Call `create_action` with `randomize_outputs: false` so output_index=0 is stable.
-    /// 5. Return `PaymentToken` with `output_index: None` — the TS convention is to set it
+    /// 1. Validate `amount` is within `1..=2_100_000_000_000_000`.
+    /// 2. Generate two nonces (prefix, suffix) via `create_nonce`.
+    /// 3. Derive a P2PKH locking key via `get_public_key` with protocol `[2, "3241645161d8"]`.
+    /// 4. Build a P2PKH locking script from the derived key hash.
+    /// 5. Call `create_action` with `randomize_outputs: false` so output_index=0 is stable.
+    /// 6. Verify the returned BEEF transaction binds `output[0]` to exact `amount` and locking script.
+    /// 7. Return `PaymentToken` with `output_index: None` — the TS convention is to set it
     ///    only at accept time (defaulted to 0 via unwrap_or(0)).
     pub async fn create_payment_token(
         &self,
         recipient: &str,
         amount: u64,
     ) -> Result<PaymentToken, MessageBoxError> {
+        if amount == 0 || amount > MAX_BSV_SATOSHIS {
+            return Err(MessageBoxError::Validation(format!(
+                "payment amount must be between 1 and {MAX_BSV_SATOSHIS} satoshis"
+            )));
+        }
+        let recipient_pk = PublicKey::from_string(recipient)
+            .map_err(|e| MessageBoxError::Validation(format!("invalid recipient key: {e}")))?;
+
         // Step 1: two nonces for key derivation
         let prefix = create_nonce(self.wallet())
             .await
@@ -117,10 +680,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     key_id: Some(format!("{prefix} {suffix}")),
                     counterparty: Some(Counterparty {
                         counterparty_type: CounterpartyType::Other,
-                        public_key: Some(
-                            PublicKey::from_string(recipient)
-                                .map_err(|e| MessageBoxError::Wallet(e.to_string()))?,
-                        ),
+                        public_key: Some(recipient_pk),
                     }),
                     privileged: false,
                     privileged_reason: None,
@@ -132,22 +692,32 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             .await
             .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
 
-        // Step 3: build P2PKH locking script from derived key
+        // Step 3: build P2PKH locking script from derived key (zero hex round-trip)
         let hash_vec = pk_result.public_key.to_hash();
-        let mut hash = [0u8; 20];
-        hash.copy_from_slice(&hash_vec);
+        let hash: [u8; 20] = hash_vec.try_into().map_err(|_| {
+            MessageBoxError::Wallet("derived public key hash was not 20 bytes".to_string())
+        })?;
         let lock_script = P2PKH::from_public_key_hash(hash)
             .lock()
             .map_err(|e| MessageBoxError::Wallet(format!("P2PKH lock error: {e}")))?;
-        // Convert to bytes via hex — avoids adding a `hex` crate dependency
-        let locking_script_bytes = from_hex(&lock_script.to_hex())
-            .map_err(|e| MessageBoxError::Wallet(format!("hex decode locking script: {e}")))?;
+        let locking_script_bytes = lock_script.to_binary();
 
         // Build custom instructions — payee matches TS wire format
         let custom_instructions = PaymentCustomInstructions {
             derivation_prefix: prefix.clone(),
             derivation_suffix: suffix.clone(),
             payee: Some(recipient.to_string()),
+        };
+
+        let expected_output = CreateActionOutput {
+            locking_script: Some(locking_script_bytes),
+            satoshis: amount,
+            output_description: "Payment for PeerPay transaction".to_string(),
+            basket: None,
+            custom_instructions: Some(
+                serde_json::to_string(&custom_instructions).map_err(MessageBoxError::Json)?,
+            ),
+            tags: None,
         };
 
         // Step 4: create the transaction
@@ -159,17 +729,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                     description: "PeerPay payment".to_string(),
                     input_beef: None,
                     inputs: None,
-                    outputs: Some(vec![CreateActionOutput {
-                        locking_script: Some(locking_script_bytes),
-                        satoshis: amount,
-                        output_description: "Payment for PeerPay transaction".to_string(),
-                        basket: None,
-                        custom_instructions: Some(
-                            serde_json::to_string(&custom_instructions)
-                                .map_err(MessageBoxError::Json)?,
-                        ),
-                        tags: None,
-                    }]),
+                    outputs: Some(vec![expected_output.clone()]),
                     lock_time: None,
                     version: None,
                     labels: Some(vec!["peerpay".to_string()]),
@@ -212,6 +772,9 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             ));
         };
 
+        // Step 6: verify the wallet preserved our exact output at index 0
+        crate::http_ops::verify_bound_payment_tx(&tx, &[expected_output])?;
+
         // NOTE: outputIndex is NOT set at creation — matches TS behavior.
         // accept_payment uses unwrap_or(0) to default to 0.
         Ok(PaymentToken {
@@ -219,6 +782,8 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             transaction: tx,
             amount,
             output_index: None,
+            note: None,
+            paymail: None,
         })
     }
 
@@ -230,6 +795,23 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         recipient: &str,
         amount: u64,
     ) -> Result<String, MessageBoxError> {
+        self.send_payment_to_host(recipient, amount, None).await
+    }
+
+    /// Send a payment to `recipient`, optionally targeting an explicit MessageBox `host`
+    /// instead of overlay host resolution.
+    ///
+    /// Validates `host` against any pinned relay identity before creating a transaction
+    /// so a pinned client never mints a payment for a refused host.
+    pub async fn send_payment_to_host(
+        &self,
+        recipient: &str,
+        amount: u64,
+        host: Option<&str>,
+    ) -> Result<String, MessageBoxError> {
+        if let Some(explicit) = host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
         let token = self.create_payment_token(recipient, amount).await?;
         let token_json = serde_json::to_string(&token)?;
         self.send_message(
@@ -239,9 +821,55 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
             false,
             false,
             None,
-            None,
+            host,
         )
         .await
+    }
+
+    /// Create (or reuse a previously minted) PeerPay payment token keyed by
+    /// `cache_key` and deliver it to `recipient`'s `payment_inbox`.
+    ///
+    /// If `create_payment_token` succeeds but relay `send_message` fails, the
+    /// minted token stays cached in `self.pending_payment_tokens` (bounded
+    /// in-process cache) so an in-process retry re-delivers the exact same
+    /// signed transaction instead of minting a duplicate on-chain spend.
+    ///
+    /// Validates `host` against any pinned relay identity before minting or
+    /// delivering.
+    pub(crate) async fn send_payment_with_token_cache(
+        &self,
+        cache_key: &str,
+        recipient: &str,
+        amount: u64,
+        host: Option<&str>,
+    ) -> Result<String, MessageBoxError> {
+        if let Some(explicit) = host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
+        let cached = crate::client::lock_ids(&self.pending_payment_tokens).get(cache_key);
+        let token = match cached {
+            Some(cached) => cached,
+            None => {
+                let minted = self.create_payment_token(recipient, amount).await?;
+                crate::client::lock_ids(&self.pending_payment_tokens)
+                    .insert(cache_key.to_string(), minted.clone());
+                minted
+            }
+        };
+        let token_json = serde_json::to_string(&token)?;
+        let msg_id = self
+            .send_message(
+                recipient,
+                "payment_inbox",
+                &token_json,
+                false,
+                false,
+                None,
+                host,
+            )
+            .await?;
+        crate::client::lock_ids(&self.pending_payment_tokens).remove(cache_key);
+        Ok(msg_id)
     }
 
     /// Send a payment to `recipient` over WebSocket with HTTP fallback.
@@ -258,6 +886,26 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         recipient: &str,
         amount: u64,
     ) -> Result<String, MessageBoxError> {
+        self.send_live_payment_to_host(recipient, amount, None)
+            .await
+    }
+
+    /// Send a payment to `recipient` over WebSocket with HTTP fallback,
+    /// optionally targeting an explicit MessageBox host instead of overlay
+    /// host resolution.
+    ///
+    /// Validates `override_host` against any pinned relay identity before
+    /// creating a transaction so a pinned client never mints a payment for a
+    /// refused host.
+    pub async fn send_live_payment_to_host(
+        &self,
+        recipient: &str,
+        amount: u64,
+        override_host: Option<&str>,
+    ) -> Result<String, MessageBoxError> {
+        if let Some(explicit) = override_host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
         let token = self.create_payment_token(recipient, amount).await?;
         let token_json = serde_json::to_string(&token)?;
         let delivery = self
@@ -268,7 +916,7 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
                 false,
                 false,
                 None,
-                None,
+                override_host,
             )
             .await?;
         Ok(delivery.message_id().to_string())
@@ -278,56 +926,85 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
     ///
     /// Wraps `listen_for_live_messages` with a callback that parses the message
     /// body as a `PaymentToken` and constructs an `IncomingPayment`. Messages
-    /// whose bodies are not valid payment tokens are silently ignored (matches
-    /// TS safeParse behavior).
+    /// whose bodies are not structurally valid payment tokens are silently
+    /// ignored (matches TS safeParse behavior).
     pub async fn listen_for_live_payments(
         &self,
         on_payment: Arc<dyn Fn(IncomingPayment) + Send + Sync>,
     ) -> Result<(), MessageBoxError> {
-        let wrapper: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
-            if let Ok(token) = serde_json::from_str::<PaymentToken>(&msg.body) {
-                let incoming = IncomingPayment {
-                    token,
-                    sender: msg.sender,
-                    message_id: msg.message_id,
-                };
-                on_payment(incoming);
-            }
-            // Silently skip messages that aren't valid payment tokens
-        });
-
-        self.listen_for_live_messages("payment_inbox", wrapper, None)
+        self.listen_for_live_payments_on_host(on_payment, None)
             .await
     }
 
-    /// Internalize a received payment and acknowledge the message.
+    /// Subscribe to live payment notifications on `payment_inbox`, optionally
+    /// targeting an explicit MessageBox host.
+    ///
+    /// A pinned client refuses another host with
+    /// [`MessageBoxError::RelayHostRefused`] before opening a socket or
+    /// subscribing.
+    pub async fn listen_for_live_payments_on_host(
+        &self,
+        on_payment: Arc<dyn Fn(IncomingPayment) + Send + Sync>,
+        override_host: Option<&str>,
+    ) -> Result<(), MessageBoxError> {
+        if let Some(explicit) = override_host {
+            let _ = self.relay_host(Some(explicit))?;
+        }
+        let my_identity_key = self.get_identity_key().await?;
+        let wrapper: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
+            if let Ok(token) = serde_json::from_str::<PaymentToken>(&msg.body) {
+                if is_structurally_valid_incoming_payment(
+                    &token,
+                    &msg.sender,
+                    Some(my_identity_key.as_str()),
+                ) {
+                    let incoming = IncomingPayment {
+                        token,
+                        sender: msg.sender,
+                        message_id: msg.message_id,
+                    };
+                    on_payment(incoming);
+                }
+            }
+        });
+
+        self.listen_for_live_messages("payment_inbox", wrapper, override_host)
+            .await
+    }
+
+    /// Re-fetch, cryptographically verify, internalize, and acknowledge a
+    /// received payment.
     ///
     /// Base64-decodes derivation_prefix/suffix back to raw bytes so the SDK's
     /// bytes_as_base64 serde re-encodes them to the original base64 strings
     /// that BSV Desktop expects.
     pub async fn accept_payment(&self, payment: &IncomingPayment) -> Result<(), MessageBoxError> {
-        let message_id = payment.message_id.clone();
-        self.accept_payment_with_ack(payment, || async move {
+        let fresh = self.resolve_fresh_incoming_payment(payment, None).await?;
+        let message_id = fresh.message_id.clone();
+        self.accept_payment_with_ack(&fresh, || async move {
             self.acknowledge_message(vec![message_id], None).await
         })
         .await
     }
 
-    /// Internalize a payment received from one explicitly selected host and
-    /// acknowledge it only on that host.
+    /// Re-fetch, cryptographically verify, internalize, and acknowledge a
+    /// payment from one explicitly selected host.
     ///
     /// This keeps a pinned-relay workflow from fanning the acknowledgement out
     /// to every host advertised for the wallet identity. A pinned client
     /// refuses another host with [`MessageBoxError::RelayHostRefused`] before
-    /// it internalizes the payment.
+    /// it queries or internalizes the payment.
     pub async fn accept_payment_from_host(
         &self,
         payment: &IncomingPayment,
         host: &str,
     ) -> Result<(), MessageBoxError> {
         let host = self.relay_host(Some(host))?;
-        let message_id = payment.message_id.clone();
-        self.accept_payment_with_ack(payment, || async move {
+        let fresh = self
+            .resolve_fresh_incoming_payment(payment, Some(host))
+            .await?;
+        let message_id = fresh.message_id.clone();
+        self.accept_payment_with_ack(&fresh, || async move {
             self.acknowledge_message(vec![message_id], Some(host)).await
         })
         .await
@@ -342,23 +1019,41 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), MessageBoxError>>,
     {
+        let _guard = PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &payment.message_id,
+            "accept_payment",
+        )?;
         self.internalize_payment(payment).await?;
         acknowledge().await
     }
 
-    /// Internalize a PeerPay token into the wallet without touching the relay.
+    /// Cryptographically verify and internalize a PeerPay token into the wallet
+    /// without touching the relay.
     async fn internalize_payment(&self, payment: &IncomingPayment) -> Result<(), MessageBoxError> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
+        // Verify BEEF structure, output index, satoshi amount, and BRC-29 P2PKH
+        // script before handing raw bytes to the wallet.
+        let _verified_amount = self.verify_incoming_payment_tx(payment).await?;
+        self.internalize_payment_verified(payment).await
+    }
 
+    /// Internalize a PeerPay token whose BEEF output and BRC-29 script have
+    /// already been verified by [`Self::verify_incoming_payment_tx`].
+    async fn internalize_payment_verified(
+        &self,
+        payment: &IncomingPayment,
+    ) -> Result<(), MessageBoxError> {
         let sender_pk = PublicKey::from_string(&payment.sender)
             .map_err(|e| MessageBoxError::Wallet(format!("invalid sender key: {e}")))?;
 
-        let prefix_bytes = STANDARD
-            .decode(&payment.token.custom_instructions.derivation_prefix)
-            .map_err(|e| MessageBoxError::Wallet(format!("base64 decode prefix: {e}")))?;
-        let suffix_bytes = STANDARD
-            .decode(&payment.token.custom_instructions.derivation_suffix)
-            .map_err(|e| MessageBoxError::Wallet(format!("base64 decode suffix: {e}")))?;
+        let prefix_bytes = decode_derivation_field(
+            &payment.token.custom_instructions.derivation_prefix,
+            "derivationPrefix",
+        )?;
+        let suffix_bytes = decode_derivation_field(
+            &payment.token.custom_instructions.derivation_suffix,
+            "derivationSuffix",
+        )?;
 
         let result = self
             .wallet()
@@ -393,24 +1088,74 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         Ok(())
     }
 
-    /// Reject a received payment.
+    /// Reject a received payment after re-fetching and cryptographically
+    /// verifying its on-chain BEEF output value and BRC-29 locking script.
     ///
-    /// - If `amount < 2000`: only acknowledges (refund after fee would be ≤ 0).
-    /// - If `amount >= 2000`: internalizes the payment, sends a refund of
-    ///   `amount - 1000`, then acknowledges — in that order, matching TS 2.5.1.
-    ///   A failed internalize prevents the refund; a failed refund (including a
-    ///   401) leaves the message on the relay so the rejection can be resumed.
-    ///
-    /// This ordering is not a durable refund journal. If the refund was sent but
-    /// the acknowledge failed, the message is still queued and a retry would
-    /// internalize (idempotent) and refund *again*. Reconcile an uncertain refund
-    /// send before retrying; the protocol offers no exactly-once refund.
+    /// - If verified on-chain `amount < 2000`: only acknowledges (refund after
+    ///   fee would be <= 0).
+    /// - If verified on-chain `amount >= 2000`: internalizes the payment, sends
+    ///   a refund of `verified_amount - 1000`, then acknowledges — in that order,
+    ///   matching TS 2.5.1.
+    /// - If the claimed JSON `token.amount` does not match the actual BRC-29
+    ///   output satoshis in the BEEF transaction, aborts fail-closed without
+    ///   internalizing, refunding, or acknowledging.
+    /// - If the refund succeeds but acknowledgment fails, returns
+    ///   [`MessageBoxError::PartialCompletion`] with stage
+    ///   [`crate::error::PartialCompletionStage::RefundedButAckFailed`].
+    ///   Retries within the same [`MessageBoxClient`] instance skip the already-sent
+    ///   refund and only re-attempt acknowledgment. Cross-restart idempotency is
+    ///   not persisted by this client; callers that persist retry state across
+    ///   process restarts MUST record `message_id` on `PartialCompletion` and
+    ///   only retry [`Self::acknowledge_message`].
     pub async fn reject_payment(&self, payment: &IncomingPayment) -> Result<(), MessageBoxError> {
+        self.reject_payment_inner(payment, None).await
+    }
+
+    /// Reject a received payment on one explicitly selected MessageBox host.
+    ///
+    /// A pinned client refuses another host with [`MessageBoxError::RelayHostRefused`]
+    /// before querying, internalizing, refunding, or acknowledging the payment.
+    pub async fn reject_payment_on_host(
+        &self,
+        payment: &IncomingPayment,
+        host: &str,
+    ) -> Result<(), MessageBoxError> {
+        let host = self.relay_host(Some(host))?;
+        self.reject_payment_inner(payment, Some(host)).await
+    }
+
+    async fn reject_payment_inner(
+        &self,
+        payment: &IncomingPayment,
+        host_override: Option<&str>,
+    ) -> Result<(), MessageBoxError> {
+        let refund_cache_key = format!("refund:{}", payment.message_id);
+        let already_refunded =
+            crate::client::lock_ids(&self.refunded_payments).contains(&payment.message_id);
+        let has_pending_refund_token =
+            crate::client::lock_ids(&self.pending_payment_tokens).contains(&refund_cache_key);
+        let fresh = if already_refunded || has_pending_refund_token {
+            payment.clone()
+        } else {
+            self.resolve_fresh_incoming_payment(payment, host_override)
+                .await?
+        };
+        let sender = fresh.sender.clone();
+        let message_id = fresh.message_id.clone();
         self.reject_payment_with(
-            payment,
-            |amount| async move { self.send_payment(&payment.sender, amount).await.map(|_| ()) },
+            &fresh,
+            |amount| async move {
+                self.send_payment_with_token_cache(
+                    &refund_cache_key,
+                    &sender,
+                    amount,
+                    host_override,
+                )
+                .await
+                .map(|_| ())
+            },
             || async move {
-                self.acknowledge_message(vec![payment.message_id.clone()], None)
+                self.acknowledge_message(vec![message_id], host_override)
                     .await
             },
         )
@@ -429,26 +1174,65 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         A: FnOnce() -> AFut,
         AFut: std::future::Future<Output = Result<(), MessageBoxError>>,
     {
-        if payment.token.amount < 2000 {
-            return acknowledge().await;
+        let _guard = PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &payment.message_id,
+            "reject_payment",
+        )?;
+
+        let already_refunded =
+            crate::client::lock_ids(&self.refunded_payments).contains(&payment.message_id);
+
+        if !already_refunded {
+            let refund_cache_key = format!("refund:{}", payment.message_id);
+            let pending_refund_amount = crate::client::lock_ids(&self.pending_payment_tokens)
+                .get(&refund_cache_key)
+                .map(|tok| tok.amount);
+
+            if let Some(cached_amount) = pending_refund_amount {
+                // Earlier attempt verified, internalized, and minted the refund token
+                // before failing relay delivery; re-deliver the cached token without
+                // re-internalizing or minting a second refund transaction.
+                refund(cached_amount).await?;
+                crate::client::lock_ids(&self.refunded_payments).insert(payment.message_id.clone());
+            } else {
+                // CRITICAL (P0-1): Always derive the refund amount strictly from the
+                // cryptographically verified on-chain BEEF output, NEVER from the
+                // untrusted JSON `payment.token.amount` field!
+                let verified_amount = self.verify_incoming_payment_tx(payment).await?;
+
+                if verified_amount < 2000 {
+                    return acknowledge().await;
+                }
+
+                self.internalize_payment_verified(payment).await?;
+                refund(verified_amount - 1000).await?;
+                crate::client::lock_ids(&self.refunded_payments).insert(payment.message_id.clone());
+            }
         }
 
-        self.internalize_payment(payment).await?;
-        refund(payment.token.amount - 1000).await?;
-        acknowledge().await
+        acknowledge().await.map_err(|err| {
+            MessageBoxError::partial_completion(
+                crate::error::PartialCompletionStage::RefundedButAckFailed,
+                payment.message_id.clone(),
+                None,
+                err.to_string(),
+            )
+        })
     }
 
-    /// List all incoming payments from the payment_inbox.
+    /// List incoming payments from the `payment_inbox` using bounded pagination
+    /// (`limit: 1000`, `page_size: 100`, `max_pages: 10`).
     ///
-    /// Uses the full multi-host `list_messages` path (matching TS `listIncomingPayments`
-    /// which calls `this.listMessages`), so payments on all advertised hosts are returned.
-    /// Silently skips messages whose bodies are not valid JSON payment tokens
-    /// (mirrors TS `safeParse` behavior).
+    /// Uses the full multi-host `list_messages_with_options` path, so payments
+    /// on all advertised hosts are returned. Silently skips messages whose
+    /// bodies are not valid JSON payment tokens (mirrors TS `safeParse`).
     pub async fn list_incoming_payments(&self) -> Result<Vec<IncomingPayment>, MessageBoxError> {
         self.list_incoming_payments_inner(None).await
     }
 
-    /// List incoming payments from one explicitly selected MessageBox host.
+    /// List incoming payments from one explicitly selected MessageBox host
+    /// using bounded pagination.
     ///
     /// No advertisement lookup or multi-host fallback is performed.
     pub async fn list_incoming_payments_from_host(
@@ -462,61 +1246,82 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         &self,
         host_override: Option<&str>,
     ) -> Result<Vec<IncomingPayment>, MessageBoxError> {
+        let my_identity_key = self.get_identity_key().await.ok();
         let messages = self
-            .list_messages("payment_inbox", false, host_override)
+            .list_messages_with_options(
+                "payment_inbox",
+                false,
+                &ListMessagesOptions::for_incoming_payments(),
+                host_override,
+            )
             .await?;
 
         let payments = messages
             .into_iter()
             .filter_map(|msg| {
-                serde_json::from_str::<PaymentToken>(&msg.body)
-                    .ok()
-                    .map(|token| IncomingPayment {
-                        token,
-                        sender: msg.sender,
-                        message_id: msg.message_id,
-                    })
+                let token = serde_json::from_str::<PaymentToken>(&msg.body).ok()?;
+                if !is_structurally_valid_incoming_payment(
+                    &token,
+                    &msg.sender,
+                    my_identity_key.as_deref(),
+                ) {
+                    return None;
+                }
+                Some(IncomingPayment {
+                    token,
+                    sender: msg.sender,
+                    message_id: msg.message_id,
+                })
             })
             .collect();
 
         Ok(payments)
     }
 
-    /// Acknowledge a notification message, internalizing any embedded delivery-fee payment.
+    /// Acknowledge a notification message, internalizing any embedded delivery-fee
+    /// or basket-insertion payment.
     ///
-    /// Ordering matches TS `@bsv/message-box-client` 2.5.1 (ts-stack #534): the relay
-    /// is the durability backstop, so a notification carrying a payment may leave the
-    /// relay only after the wallet has reported `accepted: true`.
+    /// Ordering matches TS `@bsv/message-box-client` 2.9.0: the relay is the durability
+    /// backstop, so a notification carrying a payment may leave the relay only after
+    /// the wallet has reported `accepted: true`.
     ///
+    /// - Supports both `"wallet payment"` (plus legacy omitted `protocol`) and
+    ///   `"basket insertion"` outputs atomically.
     /// - Body is not an object, lacks its own `message` member, or has no payment:
     ///   acknowledged without inspecting `payment`, returns `Ok(false)`.
     /// - Payment present but nothing internalizable (missing `tx`/`outputs`, or only
-    ///   unsupported output protocols such as `basket insertion`): **not** acknowledged,
-    ///   returns `Ok(false)`. Acknowledging would discard the payment.
+    ///   unsupported output protocols): **not** acknowledged, returns `Ok(false)`.
     /// - A malformed non-null `payment` member, transaction outside 1..=32 MiB,
-    ///   more than 101 outputs, invalid description or nested `paymentRemittance`,
-    ///   or a mixture of supported and unsupported output protocols: **not**
-    ///   acknowledged, returns `Err`.
-    /// - Internalize error, wallet declines, or an output cannot be built (missing
-    ///   required fields or non-compressed/invalid `senderIdentityKey`): **not**
-    ///   acknowledged, returns `Err`.
+    ///   more than 101 outputs, duplicate `outputIndex`, invalid description or
+    ///   remittance fields, or a mixture of supported and unsupported output
+    ///   protocols: **not** acknowledged, returns `Err`.
     /// - Stored and acknowledged: `Ok(true)`.
-    ///
-    /// Deliberate TS differences: outputs whose `protocol` field is absent are
-    /// admitted, and malformed/declined/internalize failures return `Err` rather
-    /// than resolving `false`. Both implementations retain the payment in these
-    /// failure cases. Endpoint and wire-schema compatibility are unchanged.
-    ///
-    /// One logical acknowledgement is attempted after the monetary step. This is
-    /// not a cross-host transaction: multi-host acknowledgement may partially
-    /// succeed because `acknowledge_message` succeeds when any host succeeds.
     pub async fn acknowledge_notification(
         &self,
         message: &PeerMessage,
     ) -> Result<bool, MessageBoxError> {
+        self.acknowledge_notification_on_host(message, None).await
+    }
+
+    /// Acknowledge a notification message on one explicitly selected host
+    /// (or the default/multi-host path when `host_override` is `None`),
+    /// internalizing any embedded delivery-fee or basket-insertion payment.
+    ///
+    /// A pinned client refuses another host with
+    /// [`MessageBoxError::RelayHostRefused`] before inspecting or internalizing
+    /// the notification payment.
+    pub async fn acknowledge_notification_on_host(
+        &self,
+        message: &PeerMessage,
+        host_override: Option<&str>,
+    ) -> Result<bool, MessageBoxError> {
+        if let Some(explicit) = host_override {
+            let _ = self.relay_host(Some(explicit))?;
+        }
         let message_id = message.message_id.clone();
         self.acknowledge_notification_with_ack(message, || async move {
-            self.acknowledge_message(vec![message_id], None).await
+            self.acknowledge_message(vec![message_id], host_override)
+                .await
         })
         .await
     }
@@ -530,6 +1335,11 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), MessageBoxError>>,
     {
+        let _guard = PaymentMutationGuard::acquire(
+            &self.active_payment_mutations,
+            &message.message_id,
+            "acknowledge_notification",
+        )?;
         let body = match serde_json::from_str::<serde_json::Value>(&message.body) {
             Ok(body) => body,
             Err(_) => {
@@ -553,162 +1363,19 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         // Once a non-null top-level payment member is present, parse failures
         // are payment failures. Falling through to the no-payment branch would
         // acknowledge away value that the client could not inspect.
-        let payment = serde_json::from_value::<NotificationPayment>(payment_value.clone())?;
-
-        // From here on a payment exists; it leaves the relay only once stored.
-        let (Some(tx), Some(outputs)) = (payment.tx, payment.outputs) else {
+        let Some(args) = parse_and_validate_internalize_payment(
+            payment_value,
+            true,
+            true,
+            "notification-payment",
+        )?
+        else {
             return Ok(false);
         };
-        if tx.is_empty() {
-            return Err(MessageBoxError::Validation(
-                "notification payment transaction is empty".into(),
-            ));
-        }
-        if tx.len() > 32 * 1024 * 1024 {
-            return Err(MessageBoxError::Validation(
-                "notification payment transaction exceeds 32 MiB".into(),
-            ));
-        }
-        if outputs.len() > 101 {
-            return Err(MessageBoxError::Validation(
-                "notification payment exceeds 101 outputs".into(),
-            ));
-        }
-        let description = match payment.description {
-            Some(description) => {
-                let has_control = description.chars().any(|character| {
-                    matches!(character, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}')
-                });
-                if description.is_empty()
-                    || description.trim() != description
-                    || description.len() > 50
-                    || has_control
-                {
-                    return Err(MessageBoxError::Validation(
-                        "notification payment description must be nonempty, already trimmed, at most 50 UTF-8 bytes, and contain no C0/C1 controls".into(),
-                    ));
-                }
-                description
-            }
-            None => "MessageBox recipient payment".to_string(),
-        };
-
-        let has_supported_output = outputs
-            .iter()
-            .any(|output| output.protocol.is_wallet_payment_compatible());
-        if has_supported_output {
-            if let Some(protocol) = outputs
-                .iter()
-                .find_map(|output| output.protocol.unsupported_label())
-            {
-                return Err(MessageBoxError::Validation(format!(
-                    "notification payment mixes wallet-payment outputs with unsupported protocol `{protocol}`"
-                )));
-            }
-        }
-
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
-        let mut internalize_outputs = Vec::with_capacity(outputs.len());
-        for o in outputs {
-            // Admit `protocol: "wallet payment"` AND a genuinely absent
-            // `protocol`; explicit null and other protocols stay unsupported.
-            if !o.protocol.is_wallet_payment_compatible() {
-                continue;
-            }
-            let output_index = o.output_index.ok_or_else(|| {
-                MessageBoxError::Validation(
-                    "notification payment output is missing outputIndex".into(),
-                )
-            })?;
-            let remittance = o.payment_remittance.ok_or_else(|| {
-                MessageBoxError::Validation(
-                    "notification wallet-payment output is missing paymentRemittance".into(),
-                )
-            })?;
-            let derivation_prefix = remittance.derivation_prefix.ok_or_else(|| {
-                MessageBoxError::Validation(
-                    "notification paymentRemittance is missing derivationPrefix".into(),
-                )
-            })?;
-            let derivation_suffix = remittance.derivation_suffix.ok_or_else(|| {
-                MessageBoxError::Validation(
-                    "notification paymentRemittance is missing derivationSuffix".into(),
-                )
-            })?;
-            let derivation_prefix = derivation_prefix.trim();
-            if derivation_prefix.is_empty() {
-                return Err(MessageBoxError::Validation(
-                    "notification derivationPrefix must not be empty".into(),
-                ));
-            }
-            let derivation_suffix = derivation_suffix.trim();
-            if derivation_suffix.is_empty() {
-                return Err(MessageBoxError::Validation(
-                    "notification derivationSuffix must not be empty".into(),
-                ));
-            }
-            let derivation_prefix = STANDARD.decode(derivation_prefix).map_err(|e| {
-                MessageBoxError::Validation(format!(
-                    "invalid notification derivationPrefix base64: {e}"
-                ))
-            })?;
-            let derivation_suffix = STANDARD.decode(derivation_suffix).map_err(|e| {
-                MessageBoxError::Validation(format!(
-                    "invalid notification derivationSuffix base64: {e}"
-                ))
-            })?;
-            let sender_identity_key =
-                remittance.sender_identity_key.as_deref().ok_or_else(|| {
-                    MessageBoxError::Validation(
-                        "notification paymentRemittance is missing senderIdentityKey".into(),
-                    )
-                })?;
-            if sender_identity_key.len() != 66
-                || (!sender_identity_key.starts_with("02")
-                    && !sender_identity_key.starts_with("03"))
-                || !sender_identity_key
-                    .as_bytes()
-                    .iter()
-                    .all(u8::is_ascii_hexdigit)
-            {
-                return Err(MessageBoxError::Validation(
-                    "notification senderIdentityKey must be exactly 66 ASCII hex characters with prefix 02 or 03".into(),
-                ));
-            }
-            let sender_pk = bsv::primitives::public_key::PublicKey::from_string(
-                sender_identity_key,
-            )
-            .map_err(|e| {
-                MessageBoxError::Validation(format!(
-                    "invalid notification senderIdentityKey point: {e}"
-                ))
-            })?;
-            internalize_outputs.push(InternalizeOutput::WalletPayment {
-                output_index,
-                payment: Payment {
-                    derivation_prefix,
-                    derivation_suffix,
-                    sender_identity_key: sender_pk,
-                },
-            });
-        }
-        if internalize_outputs.is_empty() {
-            return Ok(false);
-        }
 
         let result = self
             .wallet()
-            .internalize_action(
-                InternalizeActionArgs {
-                    tx,
-                    description,
-                    labels: Some(vec!["notification-payment".to_string()]),
-                    seek_permission: bsv::wallet::types::BooleanDefaultTrue(Some(false)),
-                    outputs: internalize_outputs,
-                },
-                self.originator(),
-            )
+            .internalize_action(args, self.originator())
             .await
             .map_err(|e| MessageBoxError::Wallet(e.to_string()))?;
         if !result.accepted {
@@ -749,13 +1416,14 @@ mod tests {
     type InternalizeObservations =
         Arc<std::sync::Mutex<Vec<(InternalizeActionArgs, Option<String>)>>>;
 
-    /// The last field counts `create_action` calls: payments attempted.
+    /// Field 3 counts `create_action` calls; field 4 enables synthetic BEEF minting.
     #[derive(Clone)]
     struct ArcWallet(
         Arc<ProtoWallet>,
         InternalizeMode,
         InternalizeObservations,
         Arc<std::sync::atomic::AtomicUsize>,
+        bool,
     );
 
     impl ArcWallet {
@@ -766,11 +1434,18 @@ mod tests {
                 mode,
                 Arc::default(),
                 Arc::default(),
+                false,
             )
         }
 
         fn new() -> Self {
             Self::with_mode(InternalizeMode::Passthrough)
+        }
+
+        fn minting() -> Self {
+            let mut w = Self::with_mode(InternalizeMode::Answer { accepted: true });
+            w.4 = true;
+            w
         }
 
         fn failing_internalize(message: &'static str) -> Self {
@@ -798,20 +1473,89 @@ mod tests {
             self.2.lock().expect("internalize observations").clone()
         }
 
-        /// A well-formed PeerPay token from this wallet's identity, above the refund threshold.
+        /// A well-formed PeerPay token from this wallet's identity backed by a
+        /// real BRC-29 P2PKH BEEF transaction for `amount` satoshis.
         async fn incoming_payment(&self, amount: u64) -> IncomingPayment {
+            self.incoming_payment_with_tx_amount(amount, amount, None)
+                .await
+        }
+
+        async fn incoming_payment_with_tx_amount(
+            &self,
+            tx_amount: u64,
+            claimed_amount: u64,
+            custom_locking_script: Option<bsv::script::LockingScript>,
+        ) -> IncomingPayment {
+            use bsv::transaction::beef::BEEF_V2;
+            use bsv::transaction::{Beef, Transaction, TransactionOutput};
+
+            let prefix = "dGVzdC1wcmVmaXg=";
+            let suffix = "dGVzdC1zdWZmaXg=";
+            let sender_hex = self.identity_hex().await;
+            let sender_pk = PublicKey::from_string(&sender_hex).expect("sender public key");
+
+            let locking_script = match custom_locking_script {
+                Some(script) => script,
+                None => {
+                    let derived = self
+                        .get_public_key(
+                            GetPublicKeyArgs {
+                                identity_key: false,
+                                protocol_id: Some(Protocol {
+                                    security_level: 2,
+                                    protocol: "3241645161d8".to_string(),
+                                }),
+                                key_id: Some(format!("{prefix} {suffix}")),
+                                counterparty: Some(Counterparty {
+                                    counterparty_type: CounterpartyType::Other,
+                                    public_key: Some(sender_pk),
+                                }),
+                                privileged: false,
+                                privileged_reason: None,
+                                for_self: Some(true),
+                                seek_permission: None,
+                            },
+                            None,
+                        )
+                        .await
+                        .expect("derive BRC-29 payment key");
+                    let hash: [u8; 20] = derived
+                        .public_key
+                        .to_hash()
+                        .try_into()
+                        .expect("20-byte pubkey hash");
+                    P2PKH::from_public_key_hash(hash)
+                        .lock()
+                        .expect("P2PKH lock")
+                }
+            };
+
+            let mut tx = Transaction::new();
+            tx.outputs.push(TransactionOutput {
+                satoshis: Some(tx_amount),
+                locking_script,
+                change: false,
+            });
+            let raw = tx.to_bytes().expect("tx bytes");
+            let mut beef = Beef::new(BEEF_V2);
+            beef.merge_raw_tx(&raw, None).expect("merge_raw_tx");
+            let mut beef_bytes = Vec::new();
+            beef.to_binary(&mut beef_bytes).expect("beef binary");
+
             IncomingPayment {
                 token: PaymentToken {
                     custom_instructions: PaymentCustomInstructions {
-                        derivation_prefix: "dGVzdC1wcmVmaXg=".to_string(),
-                        derivation_suffix: "dGVzdC1zdWZmaXg=".to_string(),
+                        derivation_prefix: prefix.to_string(),
+                        derivation_suffix: suffix.to_string(),
                         payee: None,
                     },
-                    transaction: vec![1, 2, 3],
-                    amount,
+                    transaction: beef_bytes,
+                    amount: claimed_amount,
                     output_index: None,
+                    note: None,
+                    paymail: None,
                 },
-                sender: self.identity_hex().await,
+                sender: sender_hex,
                 message_id: "payment-1".to_string(),
             }
         }
@@ -871,6 +1615,34 @@ mod tests {
             orig: Option<&str>,
         ) -> Result<CreateActionResult, WalletError> {
             self.3.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.4 {
+                use bsv::script::LockingScript;
+                use bsv::transaction::beef::BEEF_V2;
+                use bsv::transaction::{Beef, Transaction, TransactionOutput};
+
+                let mut tx = Transaction::new();
+                for out in args.outputs.as_deref().unwrap_or(&[]) {
+                    let locking_script =
+                        LockingScript::from_binary(out.locking_script.as_deref().unwrap_or(&[]));
+                    tx.outputs.push(TransactionOutput {
+                        satoshis: Some(out.satoshis),
+                        locking_script,
+                        change: false,
+                    });
+                }
+                let raw = tx.to_bytes().expect("tx bytes");
+                let mut beef = Beef::new(BEEF_V2);
+                beef.merge_raw_tx(&raw, None).expect("merge_raw_tx");
+                let mut beef_bytes = Vec::new();
+                beef.to_binary(&mut beef_bytes).expect("beef binary");
+                return Ok(CreateActionResult {
+                    txid: Some("00".repeat(32)),
+                    tx: Some(beef_bytes),
+                    no_send_change: None,
+                    send_with_results: None,
+                    signable_transaction: None,
+                });
+            }
             self.0.create_action(args, orig).await
         }
         async fn sign_action(
@@ -1255,6 +2027,8 @@ mod tests {
             transaction: vec![0xde, 0xad, 0xbe, 0xef],
             amount: 5000,
             output_index: None,
+            note: None,
+            paymail: None,
         };
 
         let incoming = IncomingPayment {
@@ -1497,9 +2271,8 @@ mod tests {
         }
     }
 
-    /// TS 2.5.1 parity: a payment the client cannot store stays on the relay.
-    /// Basket-insertion outputs are contract-valid but not yet supported, so the
-    /// message must not be acknowledged — acknowledging discards the payment.
+    /// TS 2.9.0 parity: a payment carrying only an unknown protocol stays on the
+    /// relay unacknowledged so value is never discarded.
     #[tokio::test]
     async fn acknowledge_notification_keeps_unsupported_payment_queued() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1513,7 +2286,7 @@ mod tests {
             bsv::services::overlay_tools::Network::Mainnet,
         );
         let message = PeerMessage {
-            message_id: "notification-with-basket-output".to_string(),
+            message_id: "notification-with-unknown-output".to_string(),
             sender: sender_identity_key.clone(),
             recipient: "recipient".to_string(),
             message_box: "notifications".to_string(),
@@ -1523,8 +2296,7 @@ mod tests {
                     "tx": [1, 2, 3],
                     "outputs": [{
                         "outputIndex": 0,
-                        "protocol": "basket insertion",
-                        "insertionRemittance": { "basket": "notifications" },
+                        "protocol": "unknown protocol",
                     }],
                 },
             })
@@ -1545,6 +2317,81 @@ mod tests {
             !acknowledged.load(Ordering::SeqCst),
             "a payment with no internalizable outputs must stay on the relay"
         );
+    }
+
+    /// Issue #12 item 3: basket insertion notification outputs are internalized
+    /// atomically and acknowledged once the wallet accepts.
+    #[tokio::test]
+    async fn acknowledge_notification_internalizes_basket_insertion_and_mixed_outputs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let wallet = ArcWallet::internalize_answering(true);
+        let sender_identity_key = wallet.identity_hex().await;
+        let observed_wallet = wallet.clone();
+        let client = client_for(wallet);
+        let message = PeerMessage {
+            message_id: "notification-with-basket-and-wallet".to_string(),
+            sender: sender_identity_key.clone(),
+            recipient: "recipient".to_string(),
+            message_box: "notifications".to_string(),
+            body: serde_json::json!({
+                "message": {},
+                "payment": {
+                    "tx": [1, 2, 3],
+                    "outputs": [
+                        {
+                            "outputIndex": 0,
+                            "protocol": "wallet payment",
+                            "paymentRemittance": {
+                                "derivationPrefix": "BAU=",
+                                "derivationSuffix": "Bgc=",
+                                "senderIdentityKey": sender_identity_key,
+                            },
+                        },
+                        {
+                            "outputIndex": 1,
+                            "protocol": "basket insertion",
+                            "insertionRemittance": {
+                                "basket": " Notifications ",
+                                "customInstructions": "{\"kind\":\"alert\"}",
+                                "tags": [" Urgent "]
+                            }
+                        }
+                    ],
+                },
+            })
+            .to_string(),
+        };
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let acknowledged_by_relay = Arc::clone(&acknowledged);
+
+        let result = client
+            .acknowledge_notification_with_ack(&message, move || async move {
+                acknowledged_by_relay.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+
+        assert!(result.expect("mixed wallet + basket insertion should succeed"));
+        assert!(acknowledged.load(Ordering::SeqCst));
+        let obs = observed_wallet.internalize_observations();
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].0.outputs.len(), 2);
+        match &obs[0].0.outputs[1] {
+            InternalizeOutput::BasketInsertion {
+                output_index,
+                insertion,
+            } => {
+                assert_eq!(*output_index, 1);
+                assert_eq!(insertion.basket, "notifications");
+                assert_eq!(insertion.tags, vec!["urgent".to_string()]);
+                assert_eq!(
+                    insertion.custom_instructions.as_deref(),
+                    Some("{\"kind\":\"alert\"}")
+                );
+            }
+            other => panic!("expected BasketInsertion output, got {other:?}"),
+        }
     }
 
     /// A notification payment is an atomic unit for this client. If any output
@@ -1580,7 +2427,7 @@ mod tests {
                         },
                         {
                             "outputIndex": 1,
-                            "protocol": "basket insertion"
+                            "protocol": "unknown protocol"
                         }
                     ],
                 },
@@ -1598,7 +2445,7 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(MessageBoxError::Validation(ref m)) if m.contains("basket insertion")),
+            matches!(result, Err(MessageBoxError::Validation(ref m)) if m.contains("unknown protocol")),
             "unsupported protocol must surface clearly, got {result:?}"
         );
         assert!(
@@ -1606,6 +2453,35 @@ mod tests {
             "supported outputs must not be partially internalized"
         );
         assert!(!acknowledged.load(Ordering::SeqCst));
+    }
+
+    /// P2-6: Concurrent payment mutations on the same message_id are rejected
+    /// while the first mutation is in flight, then permitted again once released.
+    #[tokio::test]
+    async fn payment_mutation_guard_blocks_concurrent_duplicate_mutations() {
+        let wallet = ArcWallet::internalize_answering(true);
+        let client = client_for(wallet);
+        let guard = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            "msg-dup",
+            "accept_payment",
+        )
+        .expect("first guard acquires");
+        let err = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            "msg-dup",
+            "reject_payment",
+        )
+        .err()
+        .expect("duplicate in-flight mutation must be rejected");
+        assert!(matches!(err, MessageBoxError::Validation(_)));
+        drop(guard);
+        let _reacquired = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            "msg-dup",
+            "accept_payment",
+        )
+        .expect("guard can be re-acquired after drop");
     }
 
     #[tokio::test]
@@ -2431,6 +3307,19 @@ mod tests {
         let wallet = ArcWallet::internalize_answering(true);
         let payment = wallet.incoming_payment(5000).await;
         let relay = ScriptedTransport::new();
+        relay.push(
+            200,
+            &[],
+            serde_json::json!({
+                "status": "success",
+                "messages": [{
+                    "messageId": payment.message_id,
+                    "body": serde_json::to_string(&payment.token).expect("payment token json"),
+                    "sender": payment.sender,
+                    "created_at": "2026-01-01T00:00:00Z"
+                }]
+            }),
+        );
         relay.push(200, &[], serde_json::json!({"status":"success"}));
         let client = client_for(wallet.clone())
             .with_expected_relay_key(RELAY_KEY)
@@ -2442,7 +3331,7 @@ mod tests {
             .await
             .expect_err("another host");
         assert!(
-            matches!(err, MessageBoxError::RelayHostRefused { .. }),
+            matches!(err, MessageBoxError::RelayHostRefused(_)),
             "{err:?}"
         );
         assert!(
@@ -2456,7 +3345,13 @@ mod tests {
             .expect("its own host");
         assert_eq!(wallet.internalize_observations().len(), 1);
         let urls: Vec<String> = relay.sent().into_iter().map(|r| r.url).collect();
-        assert_eq!(urls, ["https://example.com/acknowledgeMessage"]);
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/listMessages",
+                "https://example.com/acknowledgeMessage"
+            ]
+        );
     }
 
     /// A pinned client refuses a payment request call that names another
@@ -2500,7 +3395,7 @@ mod tests {
         ];
         for answer in answers {
             assert!(
-                matches!(answer, Err(MessageBoxError::RelayHostRefused { .. })),
+                matches!(answer, Err(MessageBoxError::RelayHostRefused(_))),
                 "{answer:?}"
             );
         }
@@ -2691,5 +3586,446 @@ mod tests {
             !acknowledged.load(Ordering::SeqCst),
             "relay message must remain unacknowledged when internalization fails"
         );
+    }
+
+    /// P0-1 regression: an attacker sends a 1-sat BRC-29 output while forging
+    /// `amount: 100_000_000` in the JSON wrapper. Both `reject_payment_with`
+    /// and `accept_payment_with_ack` MUST fail closed before internalizing,
+    /// refunding, or acknowledging.
+    #[tokio::test]
+    async fn forged_payment_amount_is_rejected_before_internalize_or_refund() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let wallet = ArcWallet::internalize_answering(true);
+        let forged = wallet
+            .incoming_payment_with_tx_amount(1, 100_000_000, None)
+            .await;
+        let observed_wallet = wallet.clone();
+        let client = client_for(wallet);
+
+        let refunded = Arc::new(AtomicBool::new(false));
+        let acked = Arc::new(AtomicBool::new(false));
+        let (r, a) = (Arc::clone(&refunded), Arc::clone(&acked));
+
+        let reject_res = client
+            .reject_payment_with(
+                &forged,
+                move |_| async move {
+                    r.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                move || async move {
+                    a.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(
+            matches!(reject_res, Err(MessageBoxError::Validation(ref m)) if m.contains("mismatch")),
+            "forged amount must fail reject_payment, got {reject_res:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
+        assert!(!refunded.load(Ordering::SeqCst));
+        assert!(!acked.load(Ordering::SeqCst));
+
+        let acked2 = Arc::new(AtomicBool::new(false));
+        let a2 = Arc::clone(&acked2);
+        let accept_res = client
+            .accept_payment_with_ack(&forged, move || async move {
+                a2.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert!(
+            matches!(accept_res, Err(MessageBoxError::Validation(ref m)) if m.contains("mismatch")),
+            "forged amount must fail accept_payment, got {accept_res:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
+        assert!(!acked2.load(Ordering::SeqCst));
+    }
+
+    /// P0-1 script-binding regression: a transaction whose output pays a
+    /// different P2PKH locking script than the BRC-29 key derived for this
+    /// wallet is rejected before internalizing or refunding.
+    #[tokio::test]
+    async fn wrong_locking_script_payment_is_rejected() {
+        let wallet = ArcWallet::internalize_answering(true);
+        let wrong_lock = P2PKH::from_public_key_hash([0x11u8; 20])
+            .lock()
+            .expect("wrong P2PKH lock");
+        let tampered = wallet
+            .incoming_payment_with_tx_amount(5000, 5000, Some(wrong_lock))
+            .await;
+        let observed_wallet = wallet.clone();
+        let client = client_for(wallet);
+
+        let err = client
+            .accept_payment_with_ack(&tampered, || async { Ok(()) })
+            .await
+            .expect_err("wrong locking script must be rejected");
+        assert!(
+            matches!(err, MessageBoxError::Validation(ref m) if m.contains("locking script")),
+            "{err:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
+    }
+
+    /// P1-1 regression: `create_payment_token` rejects 0 satoshis and amounts
+    /// above the 21M BSV supply cap before touching the wallet.
+    #[tokio::test]
+    async fn create_payment_token_rejects_zero_and_excessive_amounts() {
+        let wallet = ArcWallet::new();
+        let recipient = wallet.identity_hex().await;
+        let client = client_for(wallet.clone());
+
+        for bad_amount in [0u64, MAX_BSV_SATOSHIS + 1] {
+            let err = client
+                .create_payment_token(&recipient, bad_amount)
+                .await
+                .expect_err("invalid amount must be rejected");
+            assert!(matches!(err, MessageBoxError::Validation(_)), "{err:?}");
+        }
+        assert_eq!(wallet.actions(), 0);
+    }
+
+    /// P1-9 regression: duplicate `outputIndex` entries in a notification
+    /// payment are rejected before internalizing or acknowledging.
+    #[tokio::test]
+    async fn acknowledge_notification_rejects_duplicate_output_index() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let wallet = ArcWallet::internalize_answering(true);
+        let sender_identity_key = wallet.identity_hex().await;
+        let observed_wallet = wallet.clone();
+        let client = client_for(wallet);
+        let message = notification_message(
+            "notification-dup-output-index",
+            &sender_identity_key,
+            serde_json::json!({
+                "tx": [1, 2, 3],
+                "outputs": [
+                    notification_wallet_output(&sender_identity_key),
+                    notification_wallet_output(&sender_identity_key),
+                ],
+            }),
+        );
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let a = Arc::clone(&acknowledged);
+
+        let err = client
+            .acknowledge_notification_with_ack(&message, move || async move {
+                a.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect_err("duplicate outputIndex must be rejected");
+        assert!(
+            matches!(err, MessageBoxError::Validation(ref m) if m.contains("duplicate outputIndex")),
+            "{err:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
+        assert!(!acknowledged.load(Ordering::SeqCst));
+    }
+
+    /// P0-6: `reject_payment_with` surfaces `PartialCompletion(RefundedButAckFailed)`
+    /// when ack fails after refund, and an in-process retry skips re-internalizing
+    /// and re-refunding so it never double-refunds.
+    #[tokio::test]
+    async fn reject_payment_partial_completion_and_in_process_retry_does_not_double_refund() {
+        use crate::error::PartialCompletionStage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wallet = ArcWallet::internalize_answering(true);
+        let payment = wallet.incoming_payment(5000).await;
+        let observed_wallet = wallet.clone();
+        let client = client_for(wallet);
+
+        let refund_calls = Arc::new(AtomicUsize::new(0));
+        let ack_calls = Arc::new(AtomicUsize::new(0));
+
+        // Attempt 1: refund succeeds, ack fails -> PartialCompletion(RefundedButAckFailed).
+        let (r1, a1) = (refund_calls.clone(), ack_calls.clone());
+        let err = client
+            .reject_payment_with(
+                &payment,
+                move |amount| async move {
+                    assert_eq!(amount, 4000);
+                    r1.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move || async move {
+                    a1.fetch_add(1, Ordering::SeqCst);
+                    Err(MessageBoxError::Http(503, "relay busy".to_string()))
+                },
+            )
+            .await
+            .expect_err("ack failure after refund must return PartialCompletion");
+        match err {
+            MessageBoxError::PartialCompletion(pc) => {
+                assert_eq!(pc.stage, PartialCompletionStage::RefundedButAckFailed);
+                assert_eq!(pc.identifier, payment.message_id);
+            }
+            other => panic!("expected PartialCompletion, got {other:?}"),
+        }
+        assert_eq!(refund_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observed_wallet.internalize_observations().len(), 1);
+
+        // Attempt 2: same client retries -> refund & internalize skipped, only ack runs!
+        let (r2, a2) = (refund_calls.clone(), ack_calls.clone());
+        client
+            .reject_payment_with(
+                &payment,
+                move |_| async move {
+                    r2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move || async move {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("retry completes ack without double-refund");
+        assert_eq!(
+            refund_calls.load(Ordering::SeqCst),
+            1,
+            "retry MUST NOT double-refund"
+        );
+        assert_eq!(observed_wallet.internalize_observations().len(), 1);
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// P1-9: `acknowledge_notification` acquires `PaymentMutationGuard` to reject
+    /// concurrent duplicate calls for the same `message_id`, and
+    /// `acknowledge_notification_on_host` enforces pinned-host validation before
+    /// touching the wallet.
+    #[tokio::test]
+    async fn acknowledge_notification_guards_concurrent_mutation_and_honors_host_override() {
+        let wallet = ArcWallet::internalize_answering(true);
+        let sender_identity_key = wallet.identity_hex().await;
+        let observed_wallet = wallet.clone();
+        let client = crate::client::MessageBoxClient::new(
+            "https://pinned.example".to_string(),
+            wallet,
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_expected_relay_key(
+            "03aa00000000000000000000000000000000000000000000000000000000000001",
+        );
+
+        let message = notification_message(
+            "notif-guarded-1",
+            &sender_identity_key,
+            serde_json::json!({
+                "tx": [1, 2, 3],
+                "outputs": [notification_wallet_output(&sender_identity_key)],
+            }),
+        );
+
+        // Foreign host override on a pinned client is refused before wallet interaction.
+        let refused = client
+            .acknowledge_notification_on_host(&message, Some("https://foreign.example"))
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(refused, MessageBoxError::RelayHostRefused(_)),
+            "{refused:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
+
+        // Holding an active mutation guard blocks concurrent `acknowledge_notification`.
+        let _guard = PaymentMutationGuard::acquire(
+            &client.active_payment_mutations,
+            &message.message_id,
+            "other_op",
+        )
+        .expect("acquire guard");
+        let concurrent = client
+            .acknowledge_notification_with_ack(&message, || async { Ok(()) })
+            .await
+            .expect_err("concurrent mutation must be rejected");
+        assert!(
+            matches!(concurrent, MessageBoxError::Validation(ref m) if m.contains("already in progress")),
+            "{concurrent:?}"
+        );
+        assert!(observed_wallet.internalize_observations().is_empty());
+    }
+
+    /// #12.4 regression: when `send_payment_with_token_cache` mints a payment
+    /// token and `/sendMessage` transiently fails (HTTP 503), retrying under
+    /// the same cache key re-delivers the exact same serialized `PaymentToken`
+    /// without invoking `create_action` a second time, and evicts the cache
+    /// entry once delivery succeeds.
+    #[tokio::test]
+    async fn send_payment_with_token_cache_reuses_minted_token_across_transient_failure() {
+        use crate::transport::{scripted::RELAY_KEY, HttpTransport, RelayResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakySendRelay {
+            attempts: AtomicUsize,
+            captured_bodies: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HttpTransport for FlakySendRelay {
+            async fn fetch(
+                &self,
+                url: &str,
+                _method: &str,
+                body: Option<Vec<u8>>,
+                _headers: Option<std::collections::HashMap<String, String>>,
+            ) -> Result<RelayResponse, MessageBoxError> {
+                if url.ends_with("/permissions/quote") || url.contains("/permissions/quote?") {
+                    return Ok(RelayResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: br#"{"quote":{"deliveryFee":0,"recipientFee":0,"blocked":false}}"#
+                            .to_vec(),
+                        server_identity_key: Some(RELAY_KEY.to_string()),
+                    });
+                }
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+                let body_str = String::from_utf8(body.unwrap_or_default()).expect("utf8 body");
+                self.captured_bodies
+                    .lock()
+                    .expect("captured_bodies")
+                    .push(body_str);
+                if attempt == 0 {
+                    Ok(RelayResponse {
+                        status: 503,
+                        headers: Default::default(),
+                        body: br#"{"status":"error","description":"relay busy"}"#.to_vec(),
+                        server_identity_key: Some(RELAY_KEY.to_string()),
+                    })
+                } else {
+                    Ok(RelayResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: br#"{"status":"success","messageId":"delivered-msg-1"}"#.to_vec(),
+                        server_identity_key: Some(RELAY_KEY.to_string()),
+                    })
+                }
+            }
+        }
+
+        let relay = Arc::new(FlakySendRelay {
+            attempts: AtomicUsize::new(0),
+            captured_bodies: std::sync::Mutex::new(Vec::new()),
+        });
+        let wallet = ArcWallet::minting();
+        let recipient = wallet.identity_hex().await;
+        let host = "https://relay.example";
+        let client = crate::client::MessageBoxClient::new(
+            host.to_string(),
+            wallet.clone(),
+            None,
+            bsv::services::overlay_tools::Network::Local,
+        )
+        .with_expected_relay_key(RELAY_KEY)
+        .with_transport(relay.clone());
+        client.init_once.set(()).expect("skip advertisement");
+
+        let cache_key = "fulfill:req-transient-1";
+
+        // Attempt 1: mints token once, then fails on HTTP 503.
+        let err = client
+            .send_payment_with_token_cache(cache_key, &recipient, 2500, Some(host))
+            .await
+            .expect_err("first send must fail with 503");
+        assert!(matches!(err, MessageBoxError::Http(503, _)), "{err:?}");
+        assert_eq!(wallet.actions(), 1, "first attempt mints once");
+        assert!(
+            crate::client::lock_ids(&client.pending_payment_tokens).contains(cache_key),
+            "minted token must remain cached after relay failure"
+        );
+
+        // Attempt 2: reuses the cached token without calling create_action again.
+        let msg_id = client
+            .send_payment_with_token_cache(cache_key, &recipient, 2500, Some(host))
+            .await
+            .expect("retry succeeds with cached token");
+        assert_eq!(msg_id, "delivered-msg-1");
+        assert_eq!(
+            wallet.actions(),
+            1,
+            "retry MUST NOT mint a second on-chain transaction"
+        );
+        assert!(
+            !crate::client::lock_ids(&client.pending_payment_tokens).contains(cache_key),
+            "cache entry must be evicted once delivery succeeds"
+        );
+
+        let bodies = relay
+            .captured_bodies
+            .lock()
+            .expect("captured_bodies")
+            .clone();
+        assert_eq!(bodies.len(), 2);
+        let first_val: serde_json::Value = serde_json::from_str(&bodies[0]).expect("json 0");
+        let second_val: serde_json::Value = serde_json::from_str(&bodies[1]).expect("json 1");
+        let first_enc = first_val["message"]["body"].as_str().expect("body 0 str");
+        let second_enc = second_val["message"]["body"].as_str().expect("body 1 str");
+        let first_plain = crate::encryption::decrypt_body(&wallet, first_enc, &recipient, None)
+            .await
+            .expect("decrypt attempt 1");
+        let second_plain = crate::encryption::decrypt_body(&wallet, second_enc, &recipient, None)
+            .await
+            .expect("decrypt attempt 2");
+        assert_eq!(
+            first_plain, second_plain,
+            "retry must re-deliver the exact same serialized PaymentToken"
+        );
+    }
+
+    /// P2-10 regression: host-override PeerPay methods (`send_live_payment_to_host`,
+    /// `listen_for_live_payments_on_host`, `reject_payment_on_host`) enforce
+    /// pinned relay validation before minting or internalizing any payment.
+    #[tokio::test]
+    async fn host_override_payment_methods_refuse_foreign_host_before_touching_wallet() {
+        let wallet = ArcWallet::minting();
+        let recipient = wallet.identity_hex().await;
+        let payment = wallet.incoming_payment(5000).await;
+        let observed_wallet = wallet.clone();
+        let client = crate::client::MessageBoxClient::new(
+            "https://pinned.example".to_string(),
+            wallet,
+            None,
+            bsv::services::overlay_tools::Network::Mainnet,
+        )
+        .with_expected_relay_key(
+            "03aa00000000000000000000000000000000000000000000000000000000000001",
+        );
+
+        let err = client
+            .send_live_payment_to_host(&recipient, 1000, Some("https://foreign.example"))
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(err, MessageBoxError::RelayHostRefused(_)),
+            "{err:?}"
+        );
+
+        let err = client
+            .listen_for_live_payments_on_host(Arc::new(|_| {}), Some("https://foreign.example"))
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(err, MessageBoxError::RelayHostRefused(_)),
+            "{err:?}"
+        );
+
+        let err = client
+            .reject_payment_on_host(&payment, "https://foreign.example")
+            .await
+            .expect_err("foreign host must be refused");
+        assert!(
+            matches!(err, MessageBoxError::RelayHostRefused(_)),
+            "{err:?}"
+        );
+
+        assert_eq!(observed_wallet.actions(), 0);
+        assert!(observed_wallet.internalize_observations().is_empty());
     }
 }

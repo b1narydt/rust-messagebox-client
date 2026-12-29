@@ -25,6 +25,10 @@ pub(crate) const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// it returns [`MessageBoxError::RateLimited`].
 pub(crate) const DEFAULT_RATE_LIMIT_WAIT: Duration = MAX_RETRY_AFTER;
 
+/// Maximum error response body size parsed as JSON (64 KiB).
+/// Larger non-2xx bodies skip JSON deserialization to avoid CPU/heap DoS.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// One relay HTTP response.
 #[derive(Debug, Clone)]
 pub(crate) struct RelayResponse {
@@ -57,7 +61,17 @@ impl RelayResponse {
     /// - Anything else is [`MessageBoxError::Http`].
     pub(crate) fn error(&self, url: &str) -> MessageBoxError {
         let body: Option<serde_json::Map<String, serde_json::Value>> =
-            serde_json::from_slice(&self.body).ok();
+            if self.body.len() <= MAX_ERROR_BODY_BYTES {
+                serde_json::from_slice(&self.body).ok()
+            } else {
+                tracing::warn!(
+                    status = self.status,
+                    body_bytes = self.body.len(),
+                    max_bytes = MAX_ERROR_BODY_BYTES,
+                    "skipping JSON parse of oversized relay error body"
+                );
+                None
+            };
         let field = |name: &str| {
             body.as_ref()
                 .and_then(|b| b.get(name))
@@ -72,11 +86,11 @@ impl RelayResponse {
         }
 
         if let Some(code) = field("code").or_else(|| field("error")) {
-            return MessageBoxError::Relay {
-                status: self.status,
-                code: code.to_string(),
-                description: field("description").unwrap_or_default().to_string(),
-            };
+            return MessageBoxError::relay(
+                self.status,
+                code,
+                field("description").unwrap_or_default(),
+            );
         }
 
         MessageBoxError::Http(self.status, url.to_string())
@@ -87,6 +101,13 @@ impl RelayResponse {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .and_then(|(_, v)| v.trim().parse().ok())
+    }
+
+    fn header_ci(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -103,16 +124,15 @@ pub(crate) fn rate_limited(
         .and_then(|b| b.get("retry_after"))
         .and_then(|v| v.as_u64())
         .or(header_seconds);
-    MessageBoxError::RateLimited {
-        retry_after: seconds
+    MessageBoxError::rate_limited(
+        seconds
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_RETRY_AFTER)
             .clamp(DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER),
-        tier: body
-            .and_then(|b| b.get("tier"))
+        body.and_then(|b| b.get("tier"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
-    }
+    )
 }
 
 /// An authenticated HTTP transport: `AuthFetch` in production, a scripted
@@ -126,6 +146,54 @@ pub(crate) trait HttpTransport: Send + Sync {
         body: Option<Vec<u8>>,
         headers: Option<HashMap<String, String>>,
     ) -> Result<RelayResponse, MessageBoxError>;
+}
+
+/// Classify a `bsv-sdk` `AuthError` from `AuthFetch` into a `MessageBoxError`.
+///
+/// Published `bsv-sdk 0.8.0` rejects unsigned HTTP 429 responses (such as
+/// per-IP edge rate limits) as `AuthError::TransportError("HTTP 429 ...")`
+/// rather than returning a response struct. Anchoring on the `TransportError`
+/// variant and its `"HTTP 429 "` prefix maps it to [`MessageBoxError::RateLimited`]
+/// so [`RateGate`] engages immediately without misclassifying arbitrary URLs or
+/// non-transport errors.
+pub(crate) fn classify_auth_error(err: bsv::auth::AuthError) -> MessageBoxError {
+    if let bsv::auth::AuthError::TransportError(ref msg) = err {
+        if is_unsigned_429_transport_error(msg) {
+            let retry_after = extract_retry_after_seconds(msg)
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_RETRY_AFTER)
+                .clamp(DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER);
+            return MessageBoxError::rate_limited(retry_after, None);
+        }
+    }
+    MessageBoxError::Auth(err.to_string())
+}
+
+fn is_unsigned_429_transport_error(msg: &str) -> bool {
+    let trimmed = msg.trim_start();
+    trimmed.starts_with("HTTP 429 ") || trimmed.starts_with("HTTP 429:") || trimmed == "HTTP 429"
+}
+
+fn extract_retry_after_seconds(err: &str) -> Option<u64> {
+    let lower = err.to_ascii_lowercase();
+    for marker in [
+        "retry-after:",
+        "retry-after=",
+        "retry_after:",
+        "retry_after=",
+    ] {
+        if let Some((_, rest)) = lower.split_once(marker) {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(secs) = digits.parse::<u64>() {
+                return Some(secs);
+            }
+        }
+    }
+    None
 }
 
 #[async_trait]
@@ -142,7 +210,7 @@ where
     ) -> Result<RelayResponse, MessageBoxError> {
         let response = AuthFetch::fetch(self, url, method, body, headers)
             .await
-            .map_err(|e| MessageBoxError::Auth(e.to_string()))?;
+            .map_err(classify_auth_error)?;
         Ok(RelayResponse {
             status: response.status,
             headers: response.headers,
@@ -157,13 +225,24 @@ pub(crate) fn normalize_identity_key(key: &str) -> String {
     key.trim().to_ascii_lowercase()
 }
 
+/// Whether `key` is a canonical 66-character compressed secp256k1 public key
+/// (`02` or `03` prefix followed by 64 ASCII hex digits).
+pub(crate) fn is_valid_compressed_pubkey_hex(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed.len() == 66
+        && (trimmed.starts_with("02") || trimmed.starts_with("03"))
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A relay host URL in the form two spellings of one host share: scheme and
-/// host lowercase, the scheme's default port dropped, no trailing slash.
+/// host lowercase, trailing DNS dots stripped, the scheme's default port
+/// dropped, no trailing slash.
 fn normalize_host(host: &str) -> String {
     let host = host.trim();
     match url::Url::parse(host) {
         Ok(url) => {
-            let mut normal = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+            let canonical_host = crate::host::canonical_url_host(&url).unwrap_or_default();
+            let mut normal = format!("{}://{canonical_host}", url.scheme());
             if let Some(port) = url.port() {
                 normal.push_str(&format!(":{port}"));
             }
@@ -199,12 +278,12 @@ pub(crate) fn check_relay_identity(
     };
     match observed.map(normalize_identity_key) {
         Some(observed) if observed == expected => Ok(()),
-        observed => Err(MessageBoxError::RelayIdentityMismatch {
-            expected: expected.to_string(),
-            observed,
-        }),
+        observed => Err(MessageBoxError::relay_identity_mismatch(expected, observed)),
     }
 }
+
+/// Maximum number of host entries retained in [`RateGate`].
+const MAX_RATE_GATE_HOSTS: usize = 512;
 
 /// The relay's rate-limit holds, one per relay host, shared by every clone of
 /// a client's [`RelayHttp`].
@@ -237,12 +316,25 @@ impl RateGate {
 
     /// Hold `host` for `retry_after` from now. A hold that ends later stays.
     pub(crate) fn hold(&self, host: &str, retry_after: Duration, tier: Option<String>) {
-        let until = tokio::time::Instant::now() + retry_after;
+        let now = tokio::time::Instant::now();
+        let until = now + retry_after;
         let mut holds = self.holds();
+        // Evict expired entries opportunistically to prevent unbounded growth.
+        holds.retain(|_, h| h.until > now);
         let key = Self::key(host);
+        if !holds.contains_key(&key) && holds.len() >= MAX_RATE_GATE_HOSTS {
+            if let Some(evict_key) = holds
+                .iter()
+                .min_by_key(|(_, h)| h.until)
+                .map(|(k, _)| k.clone())
+            {
+                holds.remove(&evict_key);
+            }
+        }
         if holds.get(&key).is_none_or(|h| h.until < until) {
             holds.insert(key, Hold { until, tier });
         }
+        crate::client::shrink_map_if_oversized(&mut holds);
     }
 
     /// Wait until `host` is not held. When the hold ends after `deadline`,
@@ -254,18 +346,28 @@ impl RateGate {
     ) -> Result<(), MessageBoxError> {
         let key = Self::key(host);
         loop {
-            let Some(hold) = self.holds().get(&key).cloned() else {
-                return Ok(());
+            let hold = {
+                let mut holds = self.holds();
+                let Some(hold) = holds.get(&key).cloned() else {
+                    return Ok(());
+                };
+                let now = tokio::time::Instant::now();
+                if hold.until <= now {
+                    holds.remove(&key);
+                    crate::client::shrink_map_if_oversized(&mut holds);
+                    return Ok(());
+                }
+                hold
             };
             let now = tokio::time::Instant::now();
             if hold.until <= now {
+                let mut holds = self.holds();
+                holds.remove(&key);
+                crate::client::shrink_map_if_oversized(&mut holds);
                 return Ok(());
             }
             if hold.until > deadline {
-                return Err(MessageBoxError::RateLimited {
-                    retry_after: hold.until - now,
-                    tier: hold.tier,
-                });
+                return Err(MessageBoxError::rate_limited(hold.until - now, hold.tier));
             }
             // Look again after the sleep: a later refusal may have extended it.
             tokio::time::sleep_until(hold.until).await;
@@ -273,14 +375,121 @@ impl RateGate {
     }
 }
 
+/// Extract the canonical origin (`scheme://host[:port]`) for a URL,
+/// stripping trailing DNS root dots from domain hostnames.
+pub(crate) fn url_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => {
+            let canonical_host = crate::host::canonical_url_host(&parsed).unwrap_or_default();
+            let mut out = format!("{}://{canonical_host}", parsed.scheme());
+            if let Some(port) = parsed.port() {
+                out.push(':');
+                out.push_str(&port.to_string());
+            }
+            out
+        }
+        Err(_) => normalize_host(trimmed),
+    }
+}
+
+/// Maximum number of automatic per-origin TOFU identity pins stored by [`RelayHttp`].
+///
+/// Once saturated, new unpinned origins are refused fail-closed rather than
+/// silently evicting an existing TOFU pin (which would enable pin-eviction MITM
+/// downgrade attacks via attacker-controlled overlay host advertisements).
+const MAX_TOFU_ORIGIN_PINS: usize = 1_024;
+
+/// Per-origin relay identity pin store.
+///
+/// - Explicit caller-supplied pins (`max_entries: None`) are never evicted.
+/// - Automatic TOFU pins (`max_entries: Some(cap)`) fail closed on capacity
+///   saturation so an attacker cannot flood distinct origins to evict and
+///   downgrade an existing relay's pin.
+pub(crate) struct PinStore {
+    entries: std::sync::RwLock<HashMap<String, String>>,
+    max_entries: Option<usize>,
+}
+
+impl PinStore {
+    /// Create a non-evictable pin store for caller-configured explicit pins.
+    pub(crate) fn unbounded() -> Self {
+        Self {
+            entries: std::sync::RwLock::new(HashMap::new()),
+            max_entries: None,
+        }
+    }
+
+    /// Create a bounded fail-closed pin store for automatic TOFU pins.
+    pub(crate) fn bounded_fail_closed(max_entries: usize) -> Self {
+        Self {
+            entries: std::sync::RwLock::new(HashMap::new()),
+            max_entries: Some(max_entries),
+        }
+    }
+
+    pub(crate) fn get(&self, origin: &str) -> Option<String> {
+        let map = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        map.get(origin).cloned()
+    }
+
+    pub(crate) fn insert(&self, origin: String, key: String) {
+        let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        map.insert(origin, key);
+    }
+
+    /// Atomically verify an existing pin or record `observed_key` on first contact.
+    ///
+    /// If the store is bounded and at capacity for a new unpinned origin, fails
+    /// closed rather than silently evicting another origin's pin.
+    pub(crate) fn verify_or_insert(
+        &self,
+        origin: String,
+        observed_key: String,
+    ) -> Result<(), MessageBoxError> {
+        if let Some(pinned) = self.get(&origin) {
+            return check_relay_identity(Some(&pinned), Some(&observed_key));
+        }
+        let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = map.get(&origin) {
+            return check_relay_identity(Some(existing), Some(&observed_key));
+        }
+        if let Some(max) = self.max_entries {
+            if map.len() >= max {
+                return Err(MessageBoxError::Validation(format!(
+                    "TOFU relay identity pin store reached capacity ({max}); refusing unpinned origin {origin} to prevent silent pin eviction"
+                )));
+            }
+        }
+        map.insert(origin, observed_key);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove(&self, origin: &str) {
+        let mut map = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        map.remove(origin);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.read().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
 /// The client's relay HTTP handle. Cheap to clone; background tasks hold one.
 #[derive(Clone)]
 pub(crate) struct RelayHttp {
     transport: Arc<dyn HttpTransport>,
-    /// The relay identity pin, normalised. `None` trusts whichever server
-    /// answers.
+    /// The relay identity pin, normalised. `None` relies on explicit per-origin
+    /// pins and automatic per-origin TOFU pinning.
     expected_server_key: Option<String>,
-    /// With a pin, the client's own host: a request to any other URL is
+    /// Explicit per-origin expected relay identity keys (canonical origin → lowercase hex).
+    server_identity_keys_by_host: Arc<PinStore>,
+    /// Automatic per-origin Trust-On-First-Use (TOFU) identity pins shared across
+    /// HTTP and WebSocket connections.
+    tofu_identity_keys_by_host: Arc<PinStore>,
+    /// With a global pin, the client's own host: a request to any other URL is
     /// refused before it is sent.
     pinned_host: Option<String>,
     /// Rate-limit holds, shared by every clone.
@@ -290,17 +499,49 @@ pub(crate) struct RelayHttp {
 }
 
 impl RelayHttp {
+    #[cfg(test)]
     pub(crate) fn new(
         transport: Arc<dyn HttpTransport>,
         expected_server_key: Option<String>,
     ) -> Self {
+        Self::with_shared_pins(
+            transport,
+            expected_server_key,
+            Arc::new(PinStore::unbounded()),
+            Arc::new(PinStore::bounded_fail_closed(MAX_TOFU_ORIGIN_PINS)),
+        )
+    }
+
+    pub(crate) fn new_pin_stores() -> (Arc<PinStore>, Arc<PinStore>) {
+        (
+            Arc::new(PinStore::unbounded()),
+            Arc::new(PinStore::bounded_fail_closed(MAX_TOFU_ORIGIN_PINS)),
+        )
+    }
+
+    pub(crate) fn with_shared_pins(
+        transport: Arc<dyn HttpTransport>,
+        expected_server_key: Option<String>,
+        server_identity_keys_by_host: Arc<PinStore>,
+        tofu_identity_keys_by_host: Arc<PinStore>,
+    ) -> Self {
         Self {
             transport,
             expected_server_key,
+            server_identity_keys_by_host,
+            tofu_identity_keys_by_host,
             pinned_host: None,
             rate_gate: RateGate::default(),
             rate_limit_wait: DEFAULT_RATE_LIMIT_WAIT,
         }
+    }
+
+    pub(crate) fn explicit_pins(&self) -> Arc<PinStore> {
+        self.server_identity_keys_by_host.clone()
+    }
+
+    pub(crate) fn tofu_pins(&self) -> Arc<PinStore> {
+        self.tofu_identity_keys_by_host.clone()
     }
 
     /// The same handle pinned to the relay at `host` that proves
@@ -312,6 +553,71 @@ impl RelayHttp {
             pinned_host: Some(host),
             ..self
         }
+    }
+
+    /// Pin an expected server identity key for a specific host/origin without
+    /// disabling multi-host routing.
+    pub(crate) fn with_server_identity_key_for_host(self, host: &str, server_key: String) -> Self {
+        let origin = url_origin(host);
+        let key = normalize_identity_key(&server_key);
+        self.server_identity_keys_by_host.insert(origin, key);
+        self
+    }
+
+    /// Look up the effective expected relay identity key for `url`, checking:
+    /// 1. Global pin (`expected_server_key`)
+    /// 2. Explicit per-origin pin (`server_identity_keys_by_host`)
+    /// 3. Automatic per-origin TOFU pin (`tofu_identity_keys_by_host`)
+    #[cfg(test)]
+    pub(crate) fn expected_key_for_url(&self, url: &str) -> Option<String> {
+        if let Some(global) = &self.expected_server_key {
+            return Some(global.clone());
+        }
+        let origin = url_origin(url);
+        self.server_identity_keys_by_host
+            .get(&origin)
+            .or_else(|| self.tofu_identity_keys_by_host.get(&origin))
+    }
+
+    /// Verify a server's proven identity key for `url` against explicit pins
+    /// or per-origin TOFU, pinning on first valid contact.
+    ///
+    /// Fails closed if a server provides no identity key or a non-canonical key.
+    pub(crate) fn verify_and_pin_server_identity(
+        &self,
+        url: &str,
+        observed: Option<&str>,
+    ) -> Result<(), MessageBoxError> {
+        let observed_norm = observed.map(normalize_identity_key);
+        let origin = url_origin(url);
+
+        // 1. Global pin takes highest precedence.
+        if let Some(global) = self.expected_server_key.as_deref() {
+            return check_relay_identity(Some(global), observed_norm.as_deref());
+        }
+
+        // 2. Explicit per-origin pin takes second precedence.
+        if let Some(expected) = self.server_identity_keys_by_host.get(&origin) {
+            return check_relay_identity(Some(&expected), observed_norm.as_deref());
+        }
+
+        // 3. Automatic per-origin TOFU pinning: require a canonical 66-char
+        //    compressed secp256k1 key on every authenticated response/handshake.
+        let Some(observed_key) = observed_norm else {
+            return Err(MessageBoxError::relay_identity_mismatch(
+                "<canonical 66-char compressed pubkey>",
+                None,
+            ));
+        };
+        if !is_valid_compressed_pubkey_hex(&observed_key) {
+            return Err(MessageBoxError::relay_identity_mismatch(
+                "<canonical 66-char compressed pubkey>",
+                Some(observed_key),
+            ));
+        }
+
+        self.tofu_identity_keys_by_host
+            .verify_or_insert(origin, observed_key)
     }
 
     /// The same handle with a different rate-limit wait.
@@ -345,8 +651,8 @@ impl RelayHttp {
 
     /// Record a rate-limit refusal from `host`; any other error is ignored.
     pub(crate) fn hold_for_rate_limit(&self, host: &str, error: &MessageBoxError) {
-        if let MessageBoxError::RateLimited { retry_after, tier } = error {
-            self.rate_gate.hold(host, *retry_after, tier.clone());
+        if let MessageBoxError::RateLimited(err) = error {
+            self.rate_gate.hold(host, err.retry_after, err.tier.clone());
         }
     }
 
@@ -366,10 +672,18 @@ impl RelayHttp {
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<RelayResponse, MessageBoxError> {
+        if self.rate_limit_wait.is_zero() {
+            self.wait_for_rate_limit(host, deadline).await?;
+            let answer = self.fetch_ok(url, "POST", Some(body)).await;
+            if let Err(ref refused @ MessageBoxError::RateLimited(_)) = answer {
+                self.hold_for_rate_limit(host, refused);
+            }
+            return answer;
+        }
         loop {
             self.wait_for_rate_limit(host, deadline).await?;
             match self.fetch_ok(url, "POST", Some(body.clone())).await {
-                Err(refused @ MessageBoxError::RateLimited { .. }) => {
+                Err(refused @ MessageBoxError::RateLimited(_)) => {
                     self.hold_for_rate_limit(host, &refused);
                 }
                 answer => return answer,
@@ -380,12 +694,12 @@ impl RelayHttp {
     /// Send one request and return the response whatever its status.
     /// A request with a body is sent as `application/json`.
     ///
-    /// With a pin, a request to a URL off the pinned host is refused with
+    /// With a global pin, a request to a URL off the pinned host is refused with
     /// [`MessageBoxError::RelayHostRefused`] before it is sent, and a response
     /// from a server that proves another key, or none, is an error before its
-    /// status or body is looked at. (The pinned transport, `PinnedFetch`,
-    /// already refuses to sign a request for a server that proved another
-    /// key, so such a request is never sent.)
+    /// status or body is looked at. On unpinned origins, the first canonical
+    /// BRC-103 server key is TOFU-pinned per origin and enforced on all
+    /// subsequent HTTP and WebSocket requests.
     pub(crate) async fn fetch_raw(
         &self,
         url: &str,
@@ -394,20 +708,18 @@ impl RelayHttp {
     ) -> Result<RelayResponse, MessageBoxError> {
         if let Some(host) = &self.pinned_host {
             if !is_on_host(url, host) {
-                return Err(MessageBoxError::RelayHostRefused {
-                    pinned: host.clone(),
-                    requested: url.to_string(),
-                });
+                return Err(MessageBoxError::relay_host_refused(host.clone(), url));
             }
         }
         let headers = body
             .as_ref()
             .map(|_| HashMap::from([("content-type".to_string(), "application/json".to_string())]));
         let response = self.transport.fetch(url, method, body, headers).await?;
-        check_relay_identity(
-            self.expected_server_key.as_deref(),
-            response.server_identity_key.as_deref(),
-        )?;
+        let observed = response
+            .server_identity_key
+            .as_deref()
+            .or_else(|| response.header_ci("x-bsv-auth-identity-key"));
+        self.verify_and_pin_server_identity(url, observed)?;
         Ok(response)
     }
 
@@ -459,7 +771,7 @@ mod tests {
 
     fn retry_after(response: RelayResponse) -> Duration {
         match response.error("u") {
-            MessageBoxError::RateLimited { retry_after, .. } => retry_after,
+            MessageBoxError::RateLimited(err) => err.retry_after,
             other => panic!("not rate limited: {other:?}"),
         }
     }
@@ -488,8 +800,8 @@ mod tests {
             "a zero wait would resend at once"
         );
         match response(429, &[], &rate_limit_body(Some(7))).error("u") {
-            MessageBoxError::RateLimited { tier, .. } => {
-                assert_eq!(tier.as_deref(), Some("uncertified"))
+            MessageBoxError::RateLimited(err) => {
+                assert_eq!(err.tier.as_deref(), Some("uncertified"))
             }
             other => panic!("{other:?}"),
         }
@@ -519,7 +831,7 @@ mod tests {
             assert!(
                 matches!(
                     gate.wait(spelling, deadline).await,
-                    Err(MessageBoxError::RateLimited { .. })
+                    Err(MessageBoxError::RateLimited(_))
                 ),
                 "{spelling}"
             );
@@ -534,9 +846,69 @@ mod tests {
     fn a_pin_refuses_a_response_with_no_proven_key() {
         assert!(matches!(
             check_relay_identity(Some("03aa"), None),
-            Err(MessageBoxError::RelayIdentityMismatch { observed: None, .. })
+            Err(MessageBoxError::RelayIdentityMismatch(ref err)) if err.observed.is_none()
         ));
         assert!(check_relay_identity(None, None).is_ok());
+    }
+
+    /// Automatic per-origin TOFU pins the first valid canonical key per origin,
+    /// rejects silent key changes, and refuses missing/non-canonical keys.
+    #[test]
+    fn tofu_pins_per_origin_and_rejects_key_substitution() {
+        let transport = scripted::ScriptedTransport::new();
+        let http = RelayHttp::new(transport, None);
+        let key_a = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Missing or malformed server identity key is refused fail-closed.
+        assert!(matches!(
+            http.verify_and_pin_server_identity("https://relay-a.example/sendMessage", None),
+            Err(MessageBoxError::RelayIdentityMismatch(_))
+        ));
+        assert!(matches!(
+            http.verify_and_pin_server_identity(
+                "https://relay-a.example/sendMessage",
+                Some("not-a-pubkey")
+            ),
+            Err(MessageBoxError::RelayIdentityMismatch(_))
+        ));
+
+        // First valid canonical key pins origin A.
+        http.verify_and_pin_server_identity("https://relay-a.example/sendMessage", Some(key_a))
+            .expect("first contact pins");
+        assert_eq!(
+            http.expected_key_for_url("https://relay-a.example/listMessages")
+                .as_deref(),
+            Some(key_a)
+        );
+        // Same key succeeds.
+        http.verify_and_pin_server_identity("https://relay-a.example/listMessages", Some(key_a))
+            .expect("same key succeeds");
+        // Different key on same origin is refused.
+        assert!(matches!(
+            http.verify_and_pin_server_identity("https://relay-a.example/listMessages", Some(key_b)),
+            Err(MessageBoxError::RelayIdentityMismatch(ref err))
+                if err.expected == key_a && err.observed.as_deref() == Some(key_b)
+        ));
+        // Distinct origin B pins independently.
+        http.verify_and_pin_server_identity("https://relay-b.example/sendMessage", Some(key_b))
+            .expect("origin B pins independently");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_gate_evicts_expired_and_caps_entries() {
+        let gate = RateGate::default();
+        for i in 0..(MAX_RATE_GATE_HOSTS + 20) {
+            gate.hold(
+                &format!("https://host-{i}.example"),
+                Duration::from_secs(10),
+                None,
+            );
+        }
+        assert!(gate.holds().len() <= MAX_RATE_GATE_HOSTS);
+        tokio::time::advance(Duration::from_secs(15)).await;
+        gate.hold("https://fresh.example", Duration::from_secs(10), None);
+        assert_eq!(gate.holds().len(), 1);
     }
 
     /// A body naming a code (or the identity gate's `error`) keeps it; a body
@@ -545,23 +917,174 @@ mod tests {
     fn relay_refusals_keep_their_code() {
         let blocked = json!({"status":"error","code":"ERR_DELIVERY_BLOCKED","description":"Blocked recipients: 02ab"});
         match response(403, &[], &serde_json::to_vec(&blocked).unwrap()).error("u") {
-            MessageBoxError::Relay {
-                status,
-                code,
-                description,
-            } => {
-                assert_eq!((status, code.as_str()), (403, "ERR_DELIVERY_BLOCKED"));
-                assert_eq!(description, "Blocked recipients: 02ab");
+            MessageBoxError::Relay(err) => {
+                assert_eq!(
+                    (err.status, err.code.as_str()),
+                    (403, "ERR_DELIVERY_BLOCKED")
+                );
+                assert_eq!(err.description, "Blocked recipients: 02ab");
             }
             other => panic!("{other:?}"),
         }
         match response(403, &[], br#"{"error":"not_certified"}"#).error("u") {
-            MessageBoxError::Relay { code, .. } => assert_eq!(code, "not_certified"),
+            MessageBoxError::Relay(err) => assert_eq!(err.code, "not_certified"),
             other => panic!("{other:?}"),
         }
         assert!(matches!(
             response(502, &[], b"<html>bad gateway</html>").error("u"),
             MessageBoxError::Http(502, _)
+        ));
+    }
+
+    /// P1-2: trailing dots on hostnames canonicalize to the same origin/host across
+    /// `normalize_host`, `url_origin`, `RateGate`, explicit pins, and TOFU pins.
+    #[tokio::test(start_paused = true)]
+    async fn trailing_dot_hostnames_canonicalize_identically_for_pins_and_rate_gate() {
+        assert_eq!(
+            normalize_host("https://Relay.Example.:443/sendMessage"),
+            normalize_host("https://relay.example/sendMessage")
+        );
+        assert_eq!(
+            url_origin("https://Relay.Example.:443/sendMessage"),
+            url_origin("https://relay.example/listMessages")
+        );
+
+        let gate = RateGate::default();
+        gate.hold("https://relay.example", Duration::from_secs(30), None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert!(matches!(
+            gate.wait("https://relay.example./", deadline).await,
+            Err(MessageBoxError::RateLimited(_))
+        ));
+        assert!(matches!(
+            gate.wait("https://Relay.Example.:443/", deadline).await,
+            Err(MessageBoxError::RateLimited(_))
+        ));
+
+        let transport = scripted::ScriptedTransport::new();
+        let key_a = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let http = RelayHttp::new(transport, None)
+            .with_server_identity_key_for_host("https://relay.example", key_a.to_string());
+        assert_eq!(
+            http.expected_key_for_url("https://relay.example./sendMessage")
+                .as_deref(),
+            Some(key_a)
+        );
+        assert!(matches!(
+            http.verify_and_pin_server_identity("https://relay.example./sendMessage", Some(key_b)),
+            Err(MessageBoxError::RelayIdentityMismatch(_))
+        ));
+    }
+
+    /// P0-1: explicit pin stores are unbounded (never evict pins), while TOFU pin
+    /// stores fail closed at capacity rather than evicting existing pins.
+    #[test]
+    fn explicit_pins_never_evict_and_tofu_fails_closed_at_capacity() {
+        let key_a = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let tofu = PinStore::bounded_fail_closed(2);
+        tofu.verify_or_insert("https://a.example".to_string(), key_a.to_string())
+            .expect("pin 1");
+        tofu.verify_or_insert("https://b.example".to_string(), key_b.to_string())
+            .expect("pin 2");
+        assert_eq!(tofu.len(), 2);
+
+        // Existing origins continue to verify and reject mismatches.
+        tofu.verify_or_insert("https://a.example".to_string(), key_a.to_string())
+            .expect("existing pin 1 ok");
+        assert!(matches!(
+            tofu.verify_or_insert("https://a.example".to_string(), key_b.to_string()),
+            Err(MessageBoxError::RelayIdentityMismatch(_))
+        ));
+
+        // A 3rd distinct origin at capacity MUST fail closed rather than evicting.
+        let overflow = tofu.verify_or_insert("https://c.example".to_string(), key_a.to_string());
+        assert!(
+            matches!(overflow, Err(MessageBoxError::Validation(_))),
+            "TOFU at capacity must fail closed: {overflow:?}"
+        );
+        assert_eq!(tofu.get("https://a.example").as_deref(), Some(key_a));
+        assert_eq!(tofu.get("https://b.example").as_deref(), Some(key_b));
+        assert!(tofu.get("https://c.example").is_none());
+
+        // Explicit pin store is unbounded and never evicts.
+        let explicit = PinStore::unbounded();
+        for i in 0..(MAX_TOFU_ORIGIN_PINS + 5) {
+            explicit.insert(format!("https://explicit-{i}.example"), key_a.to_string());
+        }
+        assert_eq!(explicit.len(), MAX_TOFU_ORIGIN_PINS + 5);
+        assert_eq!(
+            explicit.get("https://explicit-0.example").as_deref(),
+            Some(key_a)
+        );
+    }
+
+    #[test]
+    fn relay_response_error_bounds_json_parse_on_oversized_body() {
+        // Construct a valid JSON object exceeding MAX_ERROR_BODY_BYTES (64 KiB)
+        // with a `"code"` field. Because it exceeds the cap, RelayResponse::error
+        // must skip JSON parsing and return a plain Http error (or RateLimited for 429).
+        let filler = "x".repeat(MAX_ERROR_BODY_BYTES + 128);
+        let big_json = format!(r#"{{"code":"ERR_HUGE","description":"{filler}"}}"#);
+        assert!(big_json.len() > MAX_ERROR_BODY_BYTES);
+
+        let resp_500 = RelayResponse {
+            status: 500,
+            headers: HashMap::new(),
+            body: big_json.as_bytes().to_vec(),
+            server_identity_key: None,
+        };
+        assert!(
+            matches!(
+                resp_500.error("https://relay.example/sendMessage"),
+                MessageBoxError::Http(500, _)
+            ),
+            "oversized non-2xx body must not be parsed into RelayError"
+        );
+
+        let mut headers = HashMap::new();
+        headers.insert("Retry-After".to_string(), "7".to_string());
+        let resp_429 = RelayResponse {
+            status: 429,
+            headers,
+            body: big_json.into_bytes(),
+            server_identity_key: None,
+        };
+        match resp_429.error("https://relay.example/sendMessage") {
+            MessageBoxError::RateLimited(r) => assert_eq!(r.retry_after, Duration::from_secs(7)),
+            other => panic!("expected RateLimited for 429 with oversized body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_auth_error_anchors_unsigned_429_and_rejects_false_positives() {
+        let unsigned_429 = bsv::auth::AuthError::TransportError(
+            "HTTP 429 Too Many Requests from https://relay.example/sendMessage without valid BSV authentication".to_string(),
+        );
+        assert!(matches!(
+            classify_auth_error(unsigned_429),
+            MessageBoxError::RateLimited(_)
+        ));
+
+        // URL or body mentioning "http 429" or "status 429" mid-message must NOT
+        // be misclassified as RateLimited.
+        let false_pos_url = bsv::auth::AuthError::TransportError(
+            "HTTP 500 Internal Server Error from https://example.com/status%20429/http%20429"
+                .to_string(),
+        );
+        assert!(matches!(
+            classify_auth_error(false_pos_url),
+            MessageBoxError::Auth(_)
+        ));
+
+        let non_transport = bsv::auth::AuthError::InvalidSignature(
+            "HTTP 429 fake prefix in non-transport error".to_string(),
+        );
+        assert!(matches!(
+            classify_auth_error(non_transport),
+            MessageBoxError::Auth(_)
         ));
     }
 }

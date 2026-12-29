@@ -1693,8 +1693,7 @@ async fn test_join_leave_room() {
 
     assert!(
         maybe_received2.is_err(),
-        "Client A must NOT receive message 2 after leave_room, but got: {:?}",
-        maybe_received2
+        "Client A must NOT receive message 2 after leave_room, but got: {maybe_received2:?}"
     );
     println!(
         "Phase 3 PASSED: Client A did not receive message 2 after leave_room (timeout as expected)"

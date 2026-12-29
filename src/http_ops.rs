@@ -3336,23 +3336,37 @@ mod tests {
         assert_eq!(relay.sent().len(), 1);
     }
 
-    /// An overlay tracker on a loopback port that counts the connections it
-    /// is sent and answers none. The URL is `https` because the resolver
-    /// refuses plain HTTP; the connection is counted before any TLS.
-    async fn counting_tracker() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let url = format!("https://{}", listener.local_addr().expect("addr"));
-        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = lookups.clone();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                drop(socket);
+    /// Build an overlay `LookupResolver` with a custom `LookupFacilitator` that
+    /// counts every lookup query without hitting the network (bsv-sdk 0.8.1
+    /// rejects loopback tracker URLs on non-Local networks via SSRF checks).
+    fn counting_lookup_resolver() -> (
+        bsv::services::overlay_tools::Network,
+        bsv::services::overlay_tools::LookupResolver,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        struct CountingFacilitator(Arc<std::sync::atomic::AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl bsv::services::overlay_tools::LookupFacilitator for CountingFacilitator {
+            async fn lookup(
+                &self,
+                _host: &str,
+                _question: &bsv::services::overlay_tools::LookupQuestion,
+                _timeout_ms: u64,
+            ) -> Result<bsv::services::overlay_tools::LookupAnswer, bsv::services::ServicesError>
+            {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(bsv::services::overlay_tools::LookupAnswer::OutputList { outputs: vec![] })
             }
-        });
-        (url, lookups)
+        }
+
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let network = bsv::services::overlay_tools::Network::Custom(vec![
+            "https://tracker.example".to_string(),
+        ]);
+        let resolver = crate::host_resolution::build_lookup_resolver(&network)
+            .with_facilitator(Arc::new(CountingFacilitator(lookups.clone())));
+        (network, resolver, lookups)
     }
 
     /// An ack's ids are in flight until the relay answers, so a subscription
@@ -3510,8 +3524,7 @@ mod tests {
     async fn a_pinned_client_never_asks_the_overlay_for_a_host() {
         use crate::transport::scripted::RELAY_KEY;
         use std::sync::atomic::Ordering::SeqCst;
-        let (tracker, lookups) = counting_tracker().await;
-        let network = bsv::services::overlay_tools::Network::Custom(vec![tracker]);
+        let (network, resolver, lookups) = counting_lookup_resolver();
         let relay = ScriptedTransport::new();
         relay.push(
             200,
@@ -3521,9 +3534,10 @@ mod tests {
         relay.push(200, &[], json!({"status":"success","messages":[]}));
         relay.push(200, &[], json!({"status":"success"}));
         let pinned =
-            crate::MessageBoxClient::new(HOST.to_string(), ArcWallet::new(), None, network.clone())
+            crate::MessageBoxClient::new(HOST.to_string(), ArcWallet::new(), None, network)
                 .with_expected_relay_key(RELAY_KEY)
-                .with_transport(relay.clone());
+                .with_transport(relay.clone())
+                .with_lookup_resolver(resolver);
         pinned.init_once.set(()).expect("skip the advertisement");
 
         pinned
@@ -3558,13 +3572,22 @@ mod tests {
             ]
         );
 
-        let unpinned =
-            crate::MessageBoxClient::new(HOST.to_string(), ArcWallet::new(), None, network);
+        let (unpinned_network, unpinned_resolver, unpinned_lookups) = counting_lookup_resolver();
+        let unpinned = crate::MessageBoxClient::new(
+            HOST.to_string(),
+            ArcWallet::new(),
+            None,
+            unpinned_network,
+        )
+        .with_lookup_resolver(unpinned_resolver);
         unpinned
             .resolve_host_for_recipient(RECIPIENT)
             .await
             .expect("its own host when the overlay has none");
-        assert!(lookups.load(SeqCst) > 0, "the tracker saw no lookup");
+        assert!(
+            unpinned_lookups.load(SeqCst) > 0,
+            "the tracker saw no lookup"
+        );
     }
 
     /// A pinned client refuses a call naming another host before any work
@@ -3576,13 +3599,13 @@ mod tests {
         use crate::types::{SendListParams, SetPermissionParams};
         use std::sync::atomic::Ordering::SeqCst;
         const OTHER: Option<&str> = Some("https://other.example");
-        let (tracker, lookups) = counting_tracker().await;
-        let network = bsv::services::overlay_tools::Network::Custom(vec![tracker]);
+        let (network, resolver, lookups) = counting_lookup_resolver();
         let relay = ScriptedTransport::new();
         let pinned =
             crate::MessageBoxClient::new(HOST.to_string(), ArcWallet::new(), None, network)
                 .with_expected_relay_key(RELAY_KEY)
-                .with_transport(relay.clone());
+                .with_transport(relay.clone())
+                .with_lookup_resolver(resolver);
         let list = SendListParams {
             recipients: vec![RECIPIENT.to_string()],
             message_box: "inbox".to_string(),

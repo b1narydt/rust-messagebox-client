@@ -720,7 +720,10 @@ async fn a_pinned_ws_handshake_proves_nothing_to_another_relay() {
     core.set_certificates_to_request(membership_request(server_key.clone()));
     core.set_certificate_authorizer(|_, _| async { CertificateAuthorizationDecision::Accept });
     let relay = Relay::boot(core).await;
-    let certificate = issue_membership(CLIENT_KEY, SERVER_KEY).await.certificate;
+    let certificate = issue_membership(CLIENT_KEY, SERVER_KEY)
+        .await
+        .certificate
+        .clone();
 
     let (wallet, probe) = ArcWallet::holding(CLIENT_KEY, certificate.clone());
     let pinned = MessageBoxClient::new(relay.url.clone(), wallet, None, Network::Local)
@@ -825,7 +828,10 @@ async fn boot_http_handshake_proving(
 async fn a_pinned_http_handshake_proves_nothing_to_another_relay() {
     let server_key = identity_of(SERVER_KEY).await;
     let (url, _) = boot_http_handshake(membership_request(server_key.clone())).await;
-    let certificate = issue_membership(CLIENT_KEY, SERVER_KEY).await.certificate;
+    let certificate = issue_membership(CLIENT_KEY, SERVER_KEY)
+        .await
+        .certificate
+        .clone();
     let list = format!("{url}/listMessages");
 
     for (pin, proofs) in [(identity_of(OTHER_KEY).await, 0), (server_key, 1)] {
@@ -991,7 +997,7 @@ async fn membership_certificate(
         )
         .await
         .expect("create verifier keyring");
-    VerifiableCertificate::new(master.certificate, keyring)
+    VerifiableCertificate::new(master.certificate.clone(), keyring)
 }
 
 // ---------------------------------------------------------------------------

@@ -1668,6 +1668,15 @@ impl<W: WalletInterface + Clone + 'static + Send + Sync> MessageBoxClient<W> {
         self
     }
 
+    /// Install a custom overlay [`LookupResolver`] (unit tests inject a
+    /// [`LookupFacilitator`](bsv::services::overlay_tools::LookupFacilitator)
+    /// to count lookups deterministically without loopback HTTP/TLS).
+    #[cfg(test)]
+    pub(crate) fn with_lookup_resolver(self, resolver: LookupResolver) -> Self {
+        let _ = self.lookup_resolver.set(resolver);
+        self
+    }
+
     // -----------------------------------------------------------------------
     // WebSocket live messaging
     // -----------------------------------------------------------------------
